@@ -18,7 +18,7 @@ crates/
   volley/               async load engine, package redliner-volley (no dependency on redliner)
   redliner/            the binary: config, encoders, pools, checks, SLOs, reports
   redliner-import/     drafts a config from GraphQL introspection or OpenAPI (no runtime dependency on redliner)
-configs/                example scenario files
+configs/                example scenarios, one directory each: redliner.yaml plus the files it names
 docs/                   configuration reference and implementation plans
 ```
 
@@ -32,8 +32,8 @@ in `redliner`.
 make test     # cargo test --workspace
 make lint     # cargo clippy --workspace --all-targets -- -D warnings
 make build    # release binary
-make run CONFIG=configs/rest-example.yaml
-make validate CONFIG=configs/rest-example.yaml
+make run CONFIG=configs/rest-example/redliner.yaml
+make validate CONFIG=configs/rest-example/redliner.yaml
 ```
 
 CI runs `make lint`, `make test`, `cargo +1.89 check` (MSRV), `cargo package

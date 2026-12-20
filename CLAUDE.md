@@ -9,8 +9,8 @@ Redliner is an SLO-driven HTTP load tester (a Rust port of an internal Go/Vegeta
 ```bash
 make test                          # cargo test --workspace
 make lint                          # cargo clippy --workspace --all-targets -- -D warnings
-make validate CONFIG=configs/rest-example.yaml   # parse + validate a config, fire nothing
-make run CONFIG=configs/rest-example.yaml
+make validate CONFIG=configs/rest-example/redliner.yaml   # parse + validate a config, fire nothing
+make run CONFIG=configs/rest-example/redliner.yaml
 
 cargo test -p redliner-volley                      # one crate
 cargo test -p redliner-import                      # the config importer

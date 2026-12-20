@@ -1,6 +1,6 @@
 # Redliner — common developer tasks.
 # CONFIG overrides the scenario file used by `run` / `validate`.
-CONFIG ?= configs/graphql-catalog.yaml
+CONFIG ?= configs/graphql-catalog/redliner.yaml
 
 .PHONY: build test lint install test-install test-release release release-major release-minor release-patch \
         run validate clean \
@@ -39,7 +39,7 @@ release:
 release-major release-minor release-patch:
 	sh scripts/release.sh $(@:release-%=%)
 
-## run a scenario (make run CONFIG=configs/rest-example.yaml)
+## run a scenario (make run CONFIG=configs/rest-example/redliner.yaml)
 run:
 	cargo run -p redliner -- --config $(CONFIG)
 
