@@ -117,10 +117,22 @@ pub async fn run(cli: Cli, stdout: &mut impl std::io::Write) -> Result<Summary, 
 }
 
 /// `url` without a `user:password@`, and unless `keep_query` without its query
-/// and fragment (a spec URL's query can carry a token); anything that is not
-/// a URL, or has nothing to remove, comes back unchanged.
+/// and fragment (a spec URL's query can carry a token); anything that has
+/// nothing to remove comes back unchanged.
 fn scrub(url: &str, keep_query: bool) -> String {
-    let Ok(mut u) = reqwest::Url::parse(url) else { return url.to_string() };
+    // Without a `://` a URL parser reads `alice:hunter2@host/x` as the scheme
+    // `alice` and a path, so a `user:password@` before the first `/` is taken
+    // off here.
+    let url = if url.contains("://") {
+        url
+    } else {
+        let host = &url[..url.find(['/', '?', '#']).unwrap_or(url.len())];
+        host.rfind('@').map_or(url, |at| &url[at + 1..])
+    };
+    let Ok(mut u) = reqwest::Url::parse(url) else {
+        let end = if keep_query { url.len() } else { url.find(['?', '#']).unwrap_or(url.len()) };
+        return url[..end].to_string();
+    };
     let drop_query = !keep_query && (u.query().is_some() || u.fragment().is_some());
     if u.username().is_empty() && u.password().is_none() && !drop_query {
         return url.to_string();
@@ -327,6 +339,13 @@ mod tests {
         r#"{"openapi":"3.0.0","servers":[{"url":"v1"}],"paths":{"/ping":{"get":{"operationId":"ping"}}}}"#;
 
     /// `e` and its sources, as `main` prints them.
+    /// `e` as printed, checked to hold none of the test credentials.
+    fn clean(e: &ImportError) -> String {
+        let msg = printed(e);
+        assert!(!msg.contains("alice") && !msg.contains("hunter2") && !msg.contains("T0PSECRET"), "{msg}");
+        msg
+    }
+
     fn printed(e: &ImportError) -> String {
         let mut msg = e.to_string();
         let mut source = std::error::Error::source(e);
@@ -380,12 +399,6 @@ mod tests {
         let with_secrets = |url: &str, path: &str| {
             format!("{}{path}?access_token=T0PSECRET", url.replace("http://", "http://alice:hunter2@"))
         };
-        let clean = |e: &ImportError| {
-            let msg = printed(e);
-            assert!(!msg.contains("alice") && !msg.contains("hunter2") && !msg.contains("T0PSECRET"), "{msg}");
-            msg
-        };
-
         let m = spawn_mock(404, "text/plain", String::new()).await;
         let (r, _) = run_args(&["openapi", &with_secrets(&m.url, "/missing")]).await;
         let err = r.unwrap_err();
@@ -427,6 +440,30 @@ mod tests {
         let err = r.unwrap_err();
         assert!(matches!(&err, ImportError::BadBaseUrl(u) if u == "ftp://h/api"), "{err:?}");
         clean(&err);
+    }
+
+    #[tokio::test]
+    async fn a_url_without_a_scheme_prints_no_credentials() {
+        // `alice:` parses as a URL scheme, so this has no user:password to a URL parser.
+        let (r, _) = run_args(&["graphql", "alice:hunter2@h/graphql?access_token=T0PSECRET"]).await;
+        let err = r.unwrap_err();
+        assert!(clean(&err).starts_with("h/graphql is not an http"), "{}", printed(&err));
+
+        let (r, _) = run_args(&["openapi", "alice:hunter2@h/spec.json?access_token=T0PSECRET"]).await;
+        let err = r.unwrap_err();
+        assert!(clean(&err).starts_with("h/spec.json: "), "{}", printed(&err));
+
+        let spec = fixture("petstore3.yaml");
+        let (r, _) = run_args(&["openapi", &spec, "--base-url", "alice:hunter2@h/api?access_token=T0PSECRET"]).await;
+        let err = r.unwrap_err();
+        assert!(matches!(&err, ImportError::BadBaseUrl(u) if u == "h/api"), "{err:?}");
+        clean(&err);
+    }
+
+    #[test]
+    fn scrub_keeps_an_at_sign_that_is_not_a_credential() {
+        assert_eq!(scrub("specs/v2@2024.json", false), "specs/v2@2024.json");
+        assert_eq!(scrub("/home/me@corp/spec.json", false), "/home/me@corp/spec.json");
     }
 
     #[tokio::test]
