@@ -970,7 +970,7 @@ dependencies = [
 
 [[package]]
 name = "redliner"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -994,7 +994,7 @@ dependencies = [
 
 [[package]]
 name = "redliner-import"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "clap",
  "rand",
@@ -1009,7 +1009,7 @@ dependencies = [
 
 [[package]]
 name = "redliner-volley"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "hdrhistogram",
  "http",
