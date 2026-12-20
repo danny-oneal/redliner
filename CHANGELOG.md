@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-20
+
 ### Added
 - `redliner kube` runs a load test as a Kubernetes Job with one command. It
   takes the flags of a local run, sends the config with the files and
@@ -485,7 +487,8 @@ Initial release — a from-scratch Rust port of an internal Go/Vegeta harness.
   violates one or more SLOs.
 - **Reproducibility** — a fixed `load.seed` reproduces pacing and sampling.
 
-[Unreleased]: https://github.com/danny-oneal/redliner/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/danny-oneal/redliner/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/danny-oneal/redliner/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/danny-oneal/redliner/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/danny-oneal/redliner/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/danny-oneal/redliner/compare/v0.4.1...v0.5.0
