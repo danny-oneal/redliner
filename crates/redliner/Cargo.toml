@@ -16,24 +16,24 @@ name = "redliner"
 path = "src/main.rs"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 base64 = "0.23.1"
 percent-encoding = "2.3.2"
-regex = "1.11.1"
-rand = "0.10.3"
-rand_chacha = "0.10.0"
-clap = { version = "4.5.61", features = ["derive"] }
-http = "1.5.0"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-serde-saphyr = "2.1.1"
-thiserror = "2.0.20"
-tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "signal", "sync", "process", "io-util", "time"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
+regex = "1.13.2"
+rand = "0.10.5"
+rand_chacha = "0.10.1"
+clap = { version = "4.6.10", features = ["derive"] }
+http = "1.6.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+serde-saphyr = "3.1.0"
+thiserror = "2.0.21"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "signal", "sync", "process", "io-util", "time"] }
+reqwest = { version = "0.13.5", default-features = false, features = [ "rustls", "http2" ] }
 # Published as redliner-volley (crates.io `volley` is an unrelated crate);
 # imported as `volley`. Pinned exactly: the two crates release in lockstep.
 volley = { package = "redliner-volley", version = "=0.7.0", path = "../volley" }
-chrono = { version = "0.4.45", default-features = false, features = ["std"] }
+chrono = { version = "0.4.46", default-features = false, features = ["std"] }
 # The load generator's own CPU per request: ~23% less than glibc malloc, and
 # ~2.3x less than musl's (5000 rps, local nginx).
 mimalloc = { version = "0.1.52", default-features = false }
