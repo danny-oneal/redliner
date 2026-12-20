@@ -159,6 +159,9 @@ impl RunArgs {
             cfg.target.url = u.clone();
         }
         for (k, v) in &self.header {
+            // Header names are case-insensitive, the map's keys are not:
+            // `X-Tok` has to replace a config's `x-tok`, not sit beside it.
+            cfg.target.headers.retain(|name, _| !name.eq_ignore_ascii_case(k));
             cfg.target.headers.insert(k.clone(), v.clone());
         }
         if self.insecure {
@@ -496,6 +499,25 @@ mod tests {
         assert_eq!(cfg.target.headers["X-Keep"], "k");
         assert_eq!(cfg.target.headers["X-A"], "1");
         assert_eq!(cfg.target.headers["X-B"], "two words");
+    }
+
+    #[test]
+    fn header_flags_replace_headers_of_the_same_name_ignoring_case() {
+        let mut cfg = Config::default();
+        cfg.target.headers.insert("x-tok".into(), "old".into());
+        cfg.target.headers.insert("X-Keep".into(), "k".into());
+        Args::parse_from([
+            "redliner", "-H", "X-Tok: new", "-H", "x-twice: first", "-H", "X-TWICE: second",
+        ])
+        .run.apply_overrides(&mut cfg);
+        // What is sent: the config map is case-sensitive, the header map the
+        // encoders build from it is not, and there its last key won.
+        let h = crate::encode::headers::base_headers(&cfg.target).unwrap();
+        assert_eq!(h["x-tok"], "new");
+        assert_eq!(h["x-twice"], "second");
+        assert_eq!(h["x-keep"], "k");
+        let names: Vec<&str> = cfg.target.headers.keys().map(String::as_str).collect();
+        assert_eq!(names, ["X-Keep", "X-TWICE", "X-Tok"]);
     }
 
     #[test]

@@ -10,7 +10,8 @@ use std::time::{Duration, SystemTime};
 /// Distinct error strings kept in [`Metrics::errors`].
 const MAX_ERRORS: usize = 1000;
 
-/// Latency summary (Go `vegeta.LatencyMetrics`).
+/// Latency summary (Go `vegeta.LatencyMetrics`) of the hits that were sent
+/// ([`AttackResult::was_sent`]); all zero when none was.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Latencies {
     pub total: Duration,
@@ -102,16 +103,19 @@ impl Metrics {
         self.bytes_out += r.bytes_out;
         *self.status_codes.entry(r.code).or_insert(0) += 1;
 
-        let nanos = u64::try_from(r.latency.as_nanos()).unwrap_or(u64::MAX);
-        if self.hist.record(nanos.max(1)).is_err() {
-            self.hist.saturating_record(nanos.max(1));
-        }
-        self.latency_total += r.latency;
-        if self.lat_min.is_none_or(|m| r.latency < m) {
-            self.lat_min = Some(r.latency);
-        }
-        if r.latency > self.lat_max {
-            self.lat_max = r.latency;
+        // A hit that was never sent is a request, not a latency sample.
+        if r.was_sent() {
+            let nanos = u64::try_from(r.latency.as_nanos()).unwrap_or(u64::MAX);
+            if self.hist.record(nanos.max(1)).is_err() {
+                self.hist.saturating_record(nanos.max(1));
+            }
+            self.latency_total += r.latency;
+            if self.lat_min.is_none_or(|m| r.latency < m) {
+                self.lat_min = Some(r.latency);
+            }
+            if r.latency > self.lat_max {
+                self.lat_max = r.latency;
+            }
         }
 
         if self.earliest.is_none_or(|e| r.timestamp < e) {
@@ -149,7 +153,11 @@ impl Metrics {
         let q = |p: f64| Duration::from_nanos(self.hist.value_at_quantile(p)).min(self.lat_max);
         self.latencies = Latencies {
             total: self.latency_total,
-            mean: self.latency_total / u32::try_from(self.requests).unwrap_or(u32::MAX),
+            // Over the hits that were sent; zero when none was.
+            mean: self
+                .latency_total
+                .checked_div(u32::try_from(self.hist.len()).unwrap_or(u32::MAX))
+                .unwrap_or_default(),
             p50: q(0.50),
             p90: q(0.90),
             p95: q(0.95),
@@ -300,6 +308,52 @@ mod tests {
         for (name, p) in [("p90", l.p90), ("p95", l.p95), ("p99", l.p99), ("p99.9", l.p999)] {
             assert!(p <= l.max, "{name} {p:?} > max {:?}", l.max);
         }
+    }
+
+    /// A hit that was never sent: no response and no measured latency.
+    fn unsent() -> AttackResult {
+        AttackResult {
+            code: 0,
+            latency: Duration::ZERO,
+            error: Some("build error: no target".into()),
+            ..results().remove(0)
+        }
+    }
+
+    #[test]
+    fn unsent_hits_stay_out_of_the_latency_statistics() {
+        // 100 sent hits (ten of them transport failures, which keep their
+        // measured latency) and 300 that never left: enough zeros to drag
+        // every percentile, the min and the mean to 0 if they were counted.
+        let alone = closed();
+        let mut mixed = Metrics::new();
+        for r in results() {
+            mixed.add(&r);
+        }
+        for _ in 0..300 {
+            mixed.add(&unsent());
+        }
+        mixed.close();
+
+        assert_eq!(mixed.latencies, alone.latencies);
+        assert_eq!(mixed.latencies.min, Duration::from_millis(1));
+        // Still requests, failures, errors and "no response" statuses.
+        assert_eq!(mixed.requests, 400);
+        assert_eq!(mixed.status_codes[&0], 310);
+        assert!((mixed.success - 90.0 / 400.0).abs() < 1e-9);
+        assert_eq!(mixed.errors, ["boom", "build error: no target"]);
+    }
+
+    #[test]
+    fn a_run_that_sent_nothing_has_zero_latencies() {
+        let mut m = Metrics::new();
+        for _ in 0..5 {
+            m.add(&unsent());
+        }
+        m.close();
+        assert_eq!(m.requests, 5);
+        assert_eq!(m.success, 0.0);
+        assert_eq!(m.latencies, Latencies::default());
     }
 
     #[test]

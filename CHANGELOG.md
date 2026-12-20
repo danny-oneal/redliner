@@ -6,6 +6,95 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- `target.http2: false` (the default) now means HTTP/1.1 only, for the attack
+  and the harvest probe. Over HTTPS the client used to offer both protocols,
+  so a target that supports HTTP/2 got the whole load multiplexed over HTTP/2
+  and `keep_alive` and `max_idle_conns` did nothing. Upgrade impact: an HTTPS
+  target that negotiated HTTP/2 is now hit over HTTP/1.1, one request per
+  connection at a time, so its connection count and latencies can differ from
+  earlier runs. Set `target.http2: true` to keep HTTP/2; a target that
+  accepts only HTTP/2 needs it. `http://` targets and `http2: true` are
+  unchanged.
+- `load.steps` under a `constant`, `poisson` or `ramp` profile is now a config
+  error (exit 2), even when `load.duration` is set. Such a config used to run
+  with the steps ignored. Remove `load.steps` or set `load.profile: steps`.
+- `redliner-import` no longer follows a redirect to another origin, an
+  `http://` to `https://` redirect on the same host included. The error names
+  the destination; pass that URL instead.
+- `redliner-volley`: `AttackerConfig::max_workers` now caps the in-flight
+  requests of every attack on one `Attacker` together, not each attack
+  separately; `http2: false` builds an HTTP/1.1-only client; and `Metrics`
+  latency figures cover only the hits that were sent.
+- `redliner-import`: `fetch::Fetcher::get_text` returns the final URL with the
+  body, `(String, Url)`.
+
+### Fixed
+- `-H` replaces a `target.headers` entry whose name differs only in case, and
+  a later `-H` replaces an earlier one the same way. With `x-tok: old` in the
+  config, `-H 'X-Tok: new'` used to keep both and send `old`.
+- `--validate` catches three more configs that used to pass and then fail at
+  run time:
+  - a `{{placeholder}}` in a GraphQL scenario's `headers` that names no pool
+    or harvest key, which failed every request with `unknown pool`. REST
+    scenarios were already checked.
+  - `load.steps` under a `constant`, `poisson` or `ramp` profile. The steps
+    were ignored, and without a `load.duration` the run lasted 0s: it fired
+    nothing and exited 1, or with `ramp` exited 2 once the harvest probe had
+    hit the service. The error says to set `load.profile` to `steps` or remove
+    `load.steps`.
+  - a REST `target.url` with a query string or fragment. Scenario paths are
+    appended to it, so `http://h/api?v=2` with the path `/items` requested
+    `/api?v=2/items`. Put query parameters in the scenario `path`. GraphQL
+    URLs and `--url` without a config file are unchanged.
+- Requests that were never sent no longer count as 0ns latencies. A hit
+  whose request could not be built (an invalid header value, say) or whose
+  worker panicked went into every percentile, the mean, the min and
+  `histogram.txt` as 0ns: with 70% of the hits failing to build and every
+  response taking 200ms, the summary showed `latency p50: 0ns` and a
+  `p50: 100ms` SLO passed. Latency figures and latency SLOs now cover the
+  requests that were sent, timeouts and refused connections included. Unsent
+  hits still count as requests, failures and `no response`, with their errors
+  listed. `volley::AttackResult::was_sent` tells the two apart.
+- A `steps` phase no longer waits for the previous phase's responses before
+  it starts. The next step began only when every in-flight request of the
+  step before had been answered, so the load dropped to zero between steps
+  for as long as the slowest response took, up to `target.timeout`: two 1s
+  steps at 50 rps against a target answering in 1.5s left 1.5s without a
+  request between them. A step now starts firing when the one before it stops
+  firing. The earlier step's responses are still collected, and counted under
+  their own phase and scenario. `load.max_workers` now caps the in-flight
+  requests of the whole run, overlapping phases included.
+- A profile run that falls behind its schedule says so. When the
+  `load.max_workers` cap, or a starved load generator, left hits unfired at
+  the end of a phase, the run reported the hits it did fire and nothing else:
+  `max_workers: 1` at 5000 rps for 2s fired 3,466 of 9,999 hits and exited 0
+  with a p99 of 1.2ms. It now prints `warning: load fell behind: fired 3466
+  of 9999 scheduled hits (6533 dropped); raise load.max_workers if the load
+  generator, not the target, is the bottleneck` on stderr. The exit code and
+  the SLO results are unchanged. Latency is measured from when a request is
+  sent, so the wait for a free worker is not in the latency figures; see
+  *Falling behind* in `docs/configuration.md`.
+- A `load.max_workers` beyond what the async runtime can count (2^60, say)
+  panicked with exit code 101 after the report directory was created. The cap
+  is now limited to the runtime's maximum.
+- `redliner-import`:
+  - A `-H` header and the `--bearer-env` token are never sent to an origin
+    other than the one you named. `openapi` followed a redirect to another
+    scheme, host or port and sent the `-H` headers there. Such a redirect is
+    now an error that names the destination, so you can pass that URL instead;
+    redirects within the origin are followed as before.
+  - A relative `servers` URL resolves against the URL that served the
+    document after a redirect, not the one on the command line.
+  - Error messages no longer print an `http(s)` URL's `user:password@` or
+    query string.
+    A 404 for `http://alice:hunter2@h/spec?access_token=...` printed all of
+    it.
+  - A drafted REST `target.url` never has a query string or fragment, which
+    `--validate` now rejects. One in the spec's server URL or `--base-url` is
+    dropped, with a note in the draft to add the query parameters to each
+    scenario `path`.
+
 ## [0.7.0] - 2026-12-20
 
 ### Added

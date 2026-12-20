@@ -362,7 +362,7 @@ mod tests {
 
     #[test]
     fn awkward_strings_round_trip_exactly() {
-        let url = "http://h:8080/x?y=1#frag";
+        let url = "http://h:8080/a:b/c";
         let name = "GET /a: #1";
         let path = "/a?q={{p}}&b=x y: #z";
         let body = "{\"q\":\"a \\\"b\\\"\\nc\"}";

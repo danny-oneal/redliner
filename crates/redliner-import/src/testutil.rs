@@ -25,14 +25,21 @@ pub async fn spawn_mock(status: u16, content_type: &'static str, body: String) -
 
 /// [`spawn_mock`] that also sends `extra` header lines, each ending in `\r\n`.
 pub async fn spawn_mock_with(status: u16, content_type: &'static str, body: String, extra: String) -> Mock {
+    spawn_mock_seq(vec![(status, content_type, body, extra)]).await
+}
+
+/// Answers the nth request with the nth reply (status, content type, body,
+/// extra header lines); the last reply repeats.
+pub async fn spawn_mock_seq(replies: Vec<(u16, &'static str, String, String)>) -> Mock {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = requests.clone();
     tokio::spawn(async move {
-        loop {
+        for n in 0.. {
             let Ok((mut sock, _)) = listener.accept().await else { break };
-            let (seen, body, extra) = (seen.clone(), body.clone(), extra.clone());
+            let (status, content_type, body, extra) = replies[n.min(replies.len() - 1)].clone();
+            let seen = seen.clone();
             tokio::spawn(async move {
                 let mut data = Vec::new();
                 let mut buf = [0u8; 4096];

@@ -135,7 +135,7 @@ pub fn base_url(
 fn http_only(url: String) -> Result<String, ImportError> {
     match reqwest::Url::parse(&url) {
         Ok(u) if matches!(u.scheme(), "http" | "https") => Ok(url),
-        _ => Err(ImportError::BadBaseUrl(url)),
+        _ => Err(ImportError::BadBaseUrl(crate::scrub(&url, false))),
     }
 }
 

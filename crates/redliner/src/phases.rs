@@ -70,10 +70,83 @@ pub fn build_phases(load: &LoadConfig) -> Result<Vec<Phase>, PhaseError> {
     }
 }
 
+/// How close to its deadline a phase may leave a hit unfired and still have
+/// kept up. The scheduler wakes for a hit a moment after it is due, and for a
+/// hit due just before the deadline that moment can fall past it.
+const DEADLINE_SLACK: Duration = Duration::from_millis(1);
+
+/// The hits a phase that ran into its deadline after `fired` hits left
+/// unfired: the ones its pacer had due before `duration` was up (a hit due
+/// exactly then never fires). Zero if the next hit was only due within
+/// [`DEADLINE_SLACK`] of the deadline.
+///
+/// `pacer` must be the instance the phase ran on: asked about hits past the
+/// last one it fired, a stateful pacer answers from the schedule it drew.
+pub fn unfired(pacer: &dyn Pacer, duration: Duration, fired: u64) -> u64 {
+    let due = |at: Duration, hit: u64| pacer.pace(at, hit) == (Duration::ZERO, false);
+    if !due(duration.saturating_sub(DEADLINE_SLACK), fired) {
+        return 0;
+    }
+    let end = duration.saturating_sub(Duration::from_nanos(1));
+    let mut n = 1;
+    while due(end, fired + n) {
+        n += 1;
+    }
+    n
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::{ConfigDuration, RampConfig, Step};
+
+    #[test]
+    fn unfired_counts_the_hits_due_before_the_deadline() {
+        // 5000 rps for 2s schedules 9,999 hits: the 10,000th is due at 2s.
+        let p = ConstantPacer::from_rate(5000.0);
+        assert_eq!(unfired(&p, Duration::from_secs(2), 3466), 6533);
+        assert_eq!(unfired(&p, Duration::from_secs(2), 0), 9999);
+        assert_eq!(unfired(&p, Duration::from_secs(2), 9999), 0);
+        // A phase can fire nothing in no time.
+        assert_eq!(unfired(&p, Duration::ZERO, 0), 0);
+    }
+
+    #[test]
+    fn unfired_forgives_hits_due_in_the_last_millisecond() {
+        // Hit 9,995 (0-based) is due at 1.9992s, hit 9,994 at 1.999s.
+        let p = ConstantPacer::from_rate(5000.0);
+        assert_eq!(unfired(&p, Duration::from_secs(2), 9995), 0);
+        assert_eq!(unfired(&p, Duration::from_secs(2), 9994), 5);
+    }
+
+    #[test]
+    fn unfired_reads_a_stateful_pacer_from_where_the_phase_left_it() {
+        let dur = Duration::from_secs(1);
+        // What the attack loop fires off a fresh pacer when it keeps up.
+        let scheduled = {
+            let p = PoissonPacer::new(200.0, 7);
+            let (mut elapsed, mut hits) = (Duration::ZERO, 0u64);
+            loop {
+                let (wait, _) = p.pace(elapsed, hits);
+                if wait >= dur - elapsed {
+                    break hits;
+                }
+                if wait.is_zero() {
+                    hits += 1;
+                }
+                elapsed += wait;
+            }
+        };
+        assert!((150..250).contains(&scheduled), "{scheduled}");
+        // A phase that fired 50 and then stalled until the deadline.
+        let p = PoissonPacer::new(200.0, 7);
+        for hit in 0..=50 {
+            p.pace(Duration::from_millis(10), hit);
+        }
+        assert_eq!(unfired(&p, dur, 50), scheduled - 50);
+        // The pacers that are done have nothing due.
+        assert_eq!(unfired(&ConstantPacer::from_rate(0.0), dur, 0), 0);
+    }
 
     fn step(rate: f64, secs: u64) -> Step {
         Step { rate, duration: ConfigDuration(Duration::from_secs(secs)) }

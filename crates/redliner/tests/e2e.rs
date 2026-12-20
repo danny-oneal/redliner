@@ -781,6 +781,28 @@ async fn e2e_zero_config_url_benchmarks_one_endpoint() {
     assert_eq!(manifest["config"]["scenarios"][0]["name"], "GET /items");
 }
 
+/// A REST `target.url` may not hold a query string, but `--url` may: it is
+/// split into the origin and one scenario path before the config is validated.
+#[tokio::test]
+async fn e2e_zero_config_url_keeps_its_query_string() {
+    let mock = spawn_mock().await;
+    let dir = tempdir("zero-query");
+    let url = format!("{}/search?q=1#top", origin(&mock));
+    let out = dir.to_str().unwrap();
+    let args = Args::parse_from([
+        "redliner", "--url", &url, "--rate", "50", "--duration", "1s", "--live-stats", "0s",
+        "--out", out,
+    ]);
+    assert_eq!(run(args).await, Exit::Ok);
+
+    let lines = mock.lines.lock().unwrap().clone();
+    assert!(lines.len() > 10, "expected requests, saw {}", lines.len());
+    assert!(lines.iter().all(|l| l == "GET /search?q=1 HTTP/1.1"), "{lines:?}");
+    let manifest = read_manifest(&dir);
+    assert_eq!(manifest["config"]["target"]["url"], origin(&mock));
+    assert_eq!(manifest["config"]["scenarios"][0]["request"]["path"], "/search?q=1");
+}
+
 #[tokio::test]
 async fn e2e_manifest_redacts_header_credentials() {
     let mock = spawn_mock().await;
@@ -1221,12 +1243,13 @@ async fn e2e_compare_includes_each_steps_phase() {
 const TLS_BODY: &str = "{\"data\":{\"products\":[{\"id\":7}]}}";
 
 /// An HTTPS server with the self-signed cert in tests/fixtures/tls, answering
-/// every request `200` with [`TLS_BODY`]. Returns its origin and the number
-/// of HTTP requests that got through the handshake.
-async fn spawn_tls_mock() -> (String, Arc<AtomicUsize>) {
+/// every request `200` with [`TLS_BODY`]. It offers `h2` ahead of `http/1.1`
+/// but only speaks HTTP/1.1. Returns its origin, the number of HTTP requests
+/// that got through the handshake, and the protocol each connection settled on.
+async fn spawn_tls_mock() -> (String, Arc<AtomicUsize>, Arc<Mutex<Vec<String>>>) {
     use tokio_rustls::rustls::pki_types::pem::PemObject;
     use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
-    use tokio_rustls::rustls::{crypto::ring, ServerConfig};
+    use tokio_rustls::rustls::{crypto::aws_lc_rs, ServerConfig};
 
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tls");
     let certs = CertificateDer::pem_file_iter(dir.join("self-signed.crt"))
@@ -1234,25 +1257,29 @@ async fn spawn_tls_mock() -> (String, Arc<AtomicUsize>) {
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     let key = PrivateKeyDer::from_pem_file(dir.join("self-signed.key")).unwrap();
-    let config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let mut config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .unwrap();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
-    let h = hits.clone();
+    let protocols = Arc::new(Mutex::new(Vec::new()));
+    let (h, p) = (hits.clone(), protocols.clone());
     tokio::spawn(async move {
         loop {
             let Ok((sock, _)) = listener.accept().await else { break };
-            let (acceptor, h) = (acceptor.clone(), h.clone());
+            let (acceptor, h, p) = (acceptor.clone(), h.clone(), p.clone());
             tokio::spawn(async move {
                 // A client that rejects the cert aborts the handshake here.
                 let Ok(mut tls) = acceptor.accept(sock).await else { return };
+                let alpn = tls.get_ref().1.alpn_protocol().unwrap_or_default();
+                p.lock().unwrap().push(String::from_utf8_lossy(alpn).into_owned());
                 let mut data = Vec::new();
                 let mut buf = [0u8; 4096];
                 while !data.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -1271,12 +1298,12 @@ async fn spawn_tls_mock() -> (String, Arc<AtomicUsize>) {
             });
         }
     });
-    (format!("https://127.0.0.1:{}", addr.port()), hits)
+    (format!("https://127.0.0.1:{}", addr.port()), hits, protocols)
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_insecure_tls_reaches_a_self_signed_server() {
-    let (origin, hits) = spawn_tls_mock().await;
+    let (origin, hits, _) = spawn_tls_mock().await;
     let dir = tempdir("tls");
     let url = format!("{origin}/health");
     let out = dir.to_str().unwrap();
@@ -1299,7 +1326,7 @@ async fn e2e_insecure_tls_reaches_a_self_signed_server() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_insecure_tls_covers_the_harvest_probe() {
-    let (origin, hits) = spawn_tls_mock().await;
+    let (origin, hits, _) = spawn_tls_mock().await;
     let dir = tempdir("tls-harvest");
     let p = dir.join("cfg.yaml");
     let write = |insecure: bool| {
@@ -1323,6 +1350,39 @@ async fn e2e_insecure_tls_covers_the_harvest_probe() {
     write(true);
     assert_eq!(run(args(&p, &["--out", dir.to_str().unwrap()])).await, Exit::Ok);
     assert!(hits.load(Ordering::SeqCst) > 1, "harvest probe plus attack traffic");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_https_speaks_http1_unless_http2_is_on() {
+    let (origin, hits, protocols) = spawn_tls_mock().await;
+    let dir = tempdir("tls-alpn");
+    let p = dir.join("cfg.yaml");
+    let write = |http2: &str| {
+        std::fs::write(
+            &p,
+            format!(
+                "target:\n  url: {origin}\n  protocol: rest\n  insecure_tls: true\n{http2}\
+                 load:\n  profile: constant\n  rate: 20\n  duration: 500ms\n\
+                 data:\n  harvest:\n    - request:\n        method: GET\n        path: /seed\n      extract:\n        ids: data.products[].id\n\
+                 scenarios:\n  - name: product\n    weight: 1\n    request:\n      method: GET\n      path: \"/products/{{{{ids}}}}\"\n"
+            ),
+        )
+        .unwrap();
+    };
+
+    // The default (`http2: false`): the harvest probe and every attack
+    // connection settle on HTTP/1.1, though the server prefers h2.
+    write("");
+    assert_eq!(run(args(&p, &["--out", dir.to_str().unwrap()])).await, Exit::Ok);
+    assert!(hits.load(Ordering::SeqCst) > 1, "harvest probe plus attack traffic");
+    let seen = std::mem::take(&mut *protocols.lock().unwrap());
+    assert!(seen.len() > 1 && seen.iter().all(|p| p == "http/1.1"), "{seen:?}");
+
+    // `http2: true` still asks for h2 (which this mock cannot speak).
+    write("  http2: true\n");
+    assert_ne!(run(args(&p, &["--out", dir.to_str().unwrap()])).await, Exit::Ok);
+    let seen = std::mem::take(&mut *protocols.lock().unwrap());
+    assert!(!seen.is_empty() && seen.iter().all(|p| p == "h2"), "{seen:?}");
 }
 
 #[tokio::test]
@@ -1532,4 +1592,134 @@ async fn e2e_warmup_and_phases_share_one_connection_pool() {
     // serves every phase. An attacker per phase opened one each (4 or more).
     let n = conns.load(Ordering::SeqCst);
     assert!(n <= 2, "{n} connections");
+}
+
+/// The `(phase, seq, timestamp_ns, url)` of every row in `results.jsonl`.
+fn result_rows(base: &std::path::Path) -> Vec<(String, u64, u64, String)> {
+    std::fs::read_to_string(newest_report(base).join("results.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| {
+            let v: serde_json::Value = serde_json::from_str(l).unwrap();
+            let text = |k: &str| v[k].as_str().unwrap().to_string();
+            (text("phase"), v["seq"].as_u64().unwrap(), v["timestamp_ns"].as_u64().unwrap(), text("url"))
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_next_step_starts_while_the_last_ones_hits_are_in_flight() {
+    // Every answer takes longer than a whole step.
+    let delay = std::time::Duration::from_millis(900);
+    let mock = spawn_slow_mock(delay).await;
+    let dir = tempdir("step-handover");
+    let cfg = dir.join("cfg.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "target:\n  url: {}\n  protocol: rest\n  timeout: 5s\n\
+             load:\n  profile: steps\n  seed: 8\n  steps:\n    - {{ rate: 20, duration: 500ms }}\n    - {{ rate: 20, duration: 500ms }}\n\
+             scenarios:\n  - name: a\n    request: {{ method: GET, path: /a }}\n  - name: b\n    request: {{ method: GET, path: /b }}\n",
+            origin(&mock)
+        ),
+    )
+    .unwrap();
+    assert_eq!(run(args(&cfg, &["--out", dir.to_str().unwrap(), "--live-stats", "0s"])).await, Exit::Ok);
+
+    let rows = result_rows(&dir);
+    let phase = |name: &str| -> Vec<_> { rows.iter().filter(|r| r.0 == name).collect() };
+    let (one, two) = (phase("step-1(20 rps)"), phase("step-2(20 rps)"));
+    // 20 rps for 500ms: hits 50ms apart, the one due at the deadline unfired.
+    // `seq` restarts in each step.
+    for step in [&one, &two] {
+        let mut seqs: Vec<u64> = step.iter().map(|r| r.1).collect();
+        seqs.sort_unstable();
+        assert_eq!(seqs, (0..9).collect::<Vec<u64>>(), "{rows:?}");
+    }
+    assert_eq!(rows.len(), 18, "{rows:?}");
+
+    // Step 2 takes over one 50ms interval after step 1's last hit, not once
+    // step 1's answers are back 900ms later.
+    let last = one.iter().map(|r| r.2).max().unwrap();
+    let first = two.iter().map(|r| r.2).min().unwrap();
+    assert!(first > last, "step 2 fired before step 1 was done: {rows:?}");
+    let gap = std::time::Duration::from_nanos(first - last);
+    assert!(gap < delay / 3, "gap between the steps {gap:?}");
+
+    // Each hit is attributed to the scenario its own step's targeter fired.
+    // With this seed the steps draw different mixes, so looking a hit up in
+    // the other step's targeter would miscount.
+    let a_in = |step: &[&(String, u64, u64, String)]| step.iter().filter(|r| r.3.ends_with("/a")).count();
+    assert_ne!(a_in(&one), a_in(&two), "{rows:?}");
+    let per_op: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(newest_report(&dir).join("per_operation.json")).unwrap())
+            .unwrap();
+    for (op, path) in [("a", "/a"), ("b", "/b")] {
+        let sent = rows.iter().filter(|r| r.3.ends_with(path)).count() as u64;
+        let attributed = per_op
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["name"] == op)
+            .map_or(0, |o| o["requests"].as_u64().unwrap());
+        assert!(sent > 0, "{rows:?}");
+        assert_eq!(attributed, sent, "{op}: {per_op:#}");
+    }
+}
+
+/// A profile config against `url`: its `load` block is `load`, one GET scenario.
+fn write_load_cfg(dir: &std::path::Path, url: &str, load: &str) -> std::path::PathBuf {
+    let p = dir.join("cfg.yaml");
+    std::fs::write(
+        &p,
+        format!(
+            "target:\n  url: {url}\n  protocol: rest\n  timeout: 5s\nload: {load}\n\
+             scenarios:\n  - name: get\n    request: {{ method: GET, path: /x }}\n"
+        ),
+    )
+    .unwrap();
+    p
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_profile_that_falls_behind_warns_and_keeps_its_exit_code() {
+    // 50 rps for 1s through one worker, against answers that take 200ms: the
+    // worker clears about six of the 49 scheduled hits.
+    let mock = spawn_slow_mock(std::time::Duration::from_millis(200)).await;
+    let dir = tempdir("profile-behind");
+    let load = "{ profile: constant, rate: 50, duration: 1s, max_workers: 1 }";
+    let cfg = write_load_cfg(&dir, &origin(&mock), load);
+    let (code, stderr) =
+        run_binary(&cfg, &["--out", dir.to_str().unwrap(), "--live-stats", "0s"]).await;
+
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    let fired = read_metrics(&dir)["requests"].as_u64().unwrap();
+    assert!((3..=10).contains(&fired), "fired {fired}; stderr: {stderr}");
+    let want = format!(
+        "warning: load fell behind: fired {fired} of 49 scheduled hits ({} dropped); \
+         raise load.max_workers if the load generator, not the target, is the bottleneck",
+        49 - fired
+    );
+    assert_eq!(stderr.lines().filter(|l| l.contains("fell behind")).collect::<Vec<_>>(), [want]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_profile_that_keeps_up_does_not_warn() {
+    let mock = spawn_mock().await;
+    let dir = tempdir("profile-keeps-up");
+    // Every profile's last hit is due 5ms or more before its deadline (the
+    // poisson seed draws it 33ms before), so a busy machine has room to fire it.
+    for load in [
+        "{ profile: constant, rate: 100, duration: 500ms }",
+        "{ profile: poisson, rate: 100, duration: 500ms, seed: 2 }",
+        "{ profile: ramp, duration: 500ms, ramp: { from: 20, to: 200 } }",
+        "{ profile: steps, steps: [ { rate: 50, duration: 250ms }, { rate: 100, duration: 250ms } ] }",
+    ] {
+        let cfg = write_load_cfg(&dir, &origin(&mock), load);
+        let (code, stderr) =
+            run_binary(&cfg, &["--out", dir.to_str().unwrap(), "--live-stats", "0s"]).await;
+        assert_eq!(code, Some(0), "{load}: {stderr}");
+        assert!(read_metrics(&dir)["requests"].as_u64().unwrap() > 20, "{load}: {stderr}");
+        assert!(!stderr.contains("fell behind"), "{load}: {stderr}");
+    }
 }

@@ -36,7 +36,7 @@ pub async fn run(cli: Cli, stdout: &mut impl std::io::Write) -> Result<Summary, 
     let (mut d, common) = match cli.command {
         Command::Graphql(a) => {
             if !is_http(&a.url) {
-                return Err(ImportError::NotHttp(scrub(&a.url, true)));
+                return Err(ImportError::NotHttp(scrub(&a.url, false)));
             }
             let f = Fetcher::new(&fetch_opts(&a.common))?;
             let schema = graphql::fetch_schema(&f, &a.url).await?;
@@ -61,10 +61,17 @@ pub async fn run(cli: Cli, stdout: &mut impl std::io::Write) -> Result<Summary, 
                     what: "spec url".to_string(),
                     message: e.to_string(),
                 })?;
-                (f.get_text(&a.spec).await?, Some(url))
+                // Relative servers resolve against the URL that served the
+                // document, which a redirect can move. reqwest takes the
+                // user:password out of it; put it back for the note below.
+                let (text, mut served_from) = f.get_text(&a.spec).await?;
+                let _ = served_from.set_username(url.username());
+                let _ = served_from.set_password(url.password());
+                (text, Some(served_from))
             } else {
+                // Not a file after all if it is, say, an ftp:// URL: print no credentials.
                 let text = std::fs::read_to_string(&a.spec)
-                    .map_err(|source| ImportError::Io { path: PathBuf::from(&a.spec), source })?;
+                    .map_err(|source| ImportError::Io { path: PathBuf::from(scrub(&a.spec, false)), source })?;
                 (text, None)
             };
             let doc = openapi::doc::load_doc(&text)?;
@@ -157,7 +164,7 @@ mod testutil;
 mod tests {
     use super::*;
     use crate::cli::{Cli, Command};
-    use crate::testutil::{assert_contract, spawn_mock, INTROSPECTION_JSON};
+    use crate::testutil::{assert_contract, spawn_mock, spawn_mock_seq, spawn_mock_with, INTROSPECTION_JSON};
     use clap::Parser;
     use std::path::PathBuf;
 
@@ -314,6 +321,112 @@ mod tests {
         assert_eq!(assert_contract(&yaml).target.url, format!("{}/graphql", g.url));
         // The schema is still fetched from the URL as given.
         assert!(g.requests.lock().unwrap()[0].starts_with("POST /graphql?api_key=SECRETKEY "));
+    }
+
+    const RELATIVE_SERVER_DOC: &str =
+        r#"{"openapi":"3.0.0","servers":[{"url":"v1"}],"paths":{"/ping":{"get":{"operationId":"ping"}}}}"#;
+
+    /// `e` and its sources, as `main` prints them.
+    fn printed(e: &ImportError) -> String {
+        let mut msg = e.to_string();
+        let mut source = std::error::Error::source(e);
+        while let Some(s) = source {
+            msg.push_str(&format!(": {s}"));
+            source = s.source();
+        }
+        msg
+    }
+
+    #[tokio::test]
+    async fn credentials_never_follow_a_redirect_to_another_origin() {
+        std::env::set_var("REDLINER_IMPORT_T4_TOKEN", "t0k3n-secret");
+        let other = spawn_mock(200, "application/json", RELATIVE_SERVER_DOC.to_string()).await;
+        let to = format!("{}/spec.json?sig=S1GNED", other.url.replace("http://", "http://u:pw@"));
+        let m = spawn_mock_with(302, "text/plain", String::new(), format!("Location: {to}\r\n")).await;
+        let spec = format!("{}/openapi.json", m.url);
+        let (r, yaml) = run_args(&[
+            "openapi", &spec, "-H", "X-Api-Key: k3y-secret", "--bearer-env", "REDLINER_IMPORT_T4_TOKEN",
+        ])
+        .await;
+        // The other origin is never contacted, so it sees neither credential.
+        assert!(other.requests.lock().unwrap().is_empty(), "{:?}", other.requests.lock().unwrap());
+        assert!(yaml.is_empty(), "{yaml}");
+        let err = r.unwrap_err();
+        assert!(matches!(err, ImportError::Redirect { .. }), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            format!("{spec} redirects to {}/spec.json; pass that URL instead", other.url)
+        );
+    }
+
+    #[tokio::test]
+    async fn relative_servers_resolve_against_the_url_after_a_redirect() {
+        let m = spawn_mock_seq(vec![
+            (302, "text/plain", String::new(), "Location: /moved/api/spec.json\r\n".to_string()),
+            (200, "application/json", RELATIVE_SERVER_DOC.to_string(), String::new()),
+        ])
+        .await;
+        let (r, yaml) = run_args(&["openapi", &format!("{}/openapi.json", m.url), "-H", "X-Api-Key: k3y-secret"]).await;
+        r.unwrap();
+        assert_eq!(assert_contract(&yaml).target.url, format!("{}/moved/api/v1", m.url));
+        // A redirect within the origin the user named keeps the credential.
+        let reqs = m.requests.lock().unwrap();
+        assert!(reqs[1].starts_with("GET /moved/api/spec.json "), "{}", reqs[1]);
+        assert!(reqs[1].contains("k3y-secret"), "{}", reqs[1]);
+    }
+
+    #[tokio::test]
+    async fn errors_never_print_url_credentials() {
+        let with_secrets = |url: &str, path: &str| {
+            format!("{}{path}?access_token=T0PSECRET", url.replace("http://", "http://alice:hunter2@"))
+        };
+        let clean = |e: &ImportError| {
+            let msg = printed(e);
+            assert!(!msg.contains("alice") && !msg.contains("hunter2") && !msg.contains("T0PSECRET"), "{msg}");
+            msg
+        };
+
+        let m = spawn_mock(404, "text/plain", String::new()).await;
+        let (r, _) = run_args(&["openapi", &with_secrets(&m.url, "/missing")]).await;
+        let err = r.unwrap_err();
+        assert!(matches!(err, ImportError::Status { code: 404, .. }), "{err:?}");
+        assert_eq!(clean(&err), format!("{}/missing: http status 404", m.url));
+
+        // Nothing listens on port 1.
+        let (r, _) = run_args(&["openapi", &with_secrets("http://127.0.0.1:1", "/spec")]).await;
+        let err = r.unwrap_err();
+        assert!(matches!(err, ImportError::Http { .. }), "{err:?}");
+        assert!(clean(&err).starts_with("http://127.0.0.1:1/spec: "), "{}", printed(&err));
+
+        let m = spawn_mock(200, "text/html", "<html>".to_string()).await;
+        let (r, _) = run_args(&["graphql", &with_secrets(&m.url, "/graphql")]).await;
+        let err = r.unwrap_err();
+        assert!(matches!(err, ImportError::Decode { .. }), "{err:?}");
+        assert!(clean(&err).starts_with(&format!("{}/graphql: response is not JSON", m.url)), "{}", printed(&err));
+
+        let to = with_secrets("http://127.0.0.1:1", "/graphql");
+        let m = spawn_mock_with(301, "text/plain", String::new(), format!("Location: {to}\r\n")).await;
+        let (r, _) = run_args(&["graphql", &with_secrets(&m.url, "/graphql")]).await;
+        let err = r.unwrap_err();
+        assert_eq!(
+            clean(&err),
+            format!("{}/graphql redirects to http://127.0.0.1:1/graphql; pass that URL instead", m.url)
+        );
+
+        let (r, _) = run_args(&["graphql", "ftp://alice:hunter2@h/graphql?access_token=T0PSECRET"]).await;
+        let err = r.unwrap_err();
+        assert!(clean(&err).starts_with("ftp://h/graphql is not an http"), "{}", printed(&err));
+
+        let (r, _) = run_args(&["openapi", "ftp://alice:hunter2@h/spec.json?access_token=T0PSECRET"]).await;
+        let err = r.unwrap_err();
+        assert!(clean(&err).starts_with("ftp://h/spec.json: "), "{}", printed(&err));
+
+        let spec = fixture("petstore3.yaml");
+        let (r, _) =
+            run_args(&["openapi", &spec, "--base-url", "ftp://alice:hunter2@h/api?access_token=T0PSECRET"]).await;
+        let err = r.unwrap_err();
+        assert!(matches!(&err, ImportError::BadBaseUrl(u) if u == "ftp://h/api"), "{err:?}");
+        clean(&err);
     }
 
     #[tokio::test]

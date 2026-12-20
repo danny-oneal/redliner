@@ -17,6 +17,7 @@ pub struct FetchOpts {
 }
 
 pub struct Fetcher {
+    /// For GETs: follows a redirect only within the origin the user named.
     client: reqwest::Client,
     /// For POSTs: never follows redirects, since following a 301/302 turns
     /// the POST into a GET.
@@ -52,7 +53,7 @@ impl Fetcher {
                 .danger_accept_invalid_certs(opts.insecure)
         };
         let http = |source: reqwest::Error| ImportError::Http { url: "http client".into(), source };
-        let client = builder().build().map_err(http)?;
+        let client = builder().redirect(same_origin_only()).build().map_err(http)?;
         let post_client = builder().redirect(reqwest::redirect::Policy::none()).build().map_err(http)?;
         Ok(Fetcher { client, post_client, headers })
     }
@@ -67,57 +68,76 @@ impl Fetcher {
             .headers(self.headers.clone())
             .header(CONTENT_TYPE, "application/json")
             .body(body.to_string());
-        let (code, location, bytes) = self.send(url, req).await?;
-        if let (300..=399, Some(location)) = (code, location) {
-            return Err(ImportError::Redirect { url: url.to_string(), location });
-        }
+        let (code, _, bytes) = self.send(url, req).await?;
         let ok = (200..300).contains(&code);
         match serde_json::from_slice::<Value>(&bytes) {
             Ok(v) if ok || v.get("errors").is_some() => Ok(v),
-            Ok(_) => Err(ImportError::Status { url: url.to_string(), code }),
+            Ok(_) => Err(ImportError::Status { url: shown(url), code }),
             Err(e) if ok => Err(ImportError::Decode {
-                what: url.to_string(),
+                what: shown(url),
                 message: format!("response is not JSON: {e}"),
             }),
-            Err(_) => Err(ImportError::Status { url: url.to_string(), code }),
+            Err(_) => Err(ImportError::Status { url: shown(url), code }),
         }
     }
 
-    /// GETs `url` as text; a non-2xx reply is its status.
-    pub async fn get_text(&self, url: &str) -> Result<String, ImportError> {
+    /// GETs `url` as text, with the URL that served it: `url`, or where a
+    /// redirect within its origin led. A non-2xx reply is its status.
+    pub async fn get_text(&self, url: &str) -> Result<(String, reqwest::Url), ImportError> {
         let req = self.client.get(url).headers(self.headers.clone());
-        let (code, _, bytes) = self.send(url, req).await?;
+        let (code, served_from, bytes) = self.send(url, req).await?;
         if !(200..300).contains(&code) {
-            return Err(ImportError::Status { url: url.to_string(), code });
+            return Err(ImportError::Status { url: shown(url), code });
         }
-        String::from_utf8(bytes).map_err(|e| ImportError::Decode {
-            what: url.to_string(),
+        let text = String::from_utf8(bytes).map_err(|e| ImportError::Decode {
+            what: shown(url),
             message: format!("response is not UTF-8: {e}"),
-        })
+        })?;
+        Ok((text, served_from))
     }
 
+    /// The reply's status, the URL that sent it, and its body. A redirect
+    /// the client did not follow is an error naming where it leads.
     async fn send(
         &self,
         url: &str,
         req: reqwest::RequestBuilder,
-    ) -> Result<(u16, Option<String>, Vec<u8>), ImportError> {
-        let resp = req
-            .send()
-            .await
-            .map_err(|source| ImportError::Http { url: url.to_string(), source })?;
+    ) -> Result<(u16, reqwest::Url, Vec<u8>), ImportError> {
+        // reqwest's message repeats the URL, query string included.
+        let http = |source: reqwest::Error| ImportError::Http { url: shown(url), source: source.without_url() };
+        let resp = req.send().await.map_err(http)?;
         let code = resp.status().as_u16();
-        // Absolute, so a relative Location still names a usable URL.
-        let location = resp
-            .headers()
-            .get(LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .map(|l| resp.url().join(l).map_or_else(|_| l.to_string(), |u| u.to_string()));
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|source| ImportError::Http { url: url.to_string(), source })?;
-        Ok((code, location, bytes.to_vec()))
+        let from = resp.url().clone();
+        let location = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok());
+        if let (300..=399, Some(l)) = (code, location) {
+            // Absolute, so a relative Location still names a usable URL.
+            let location = from.join(l).map_or_else(|_| l.to_string(), |u| u.to_string());
+            return Err(ImportError::Redirect { url: shown(url), location: shown(&location) });
+        }
+        let bytes = resp.bytes().await.map_err(http)?;
+        Ok((code, from, bytes.to_vec()))
     }
+}
+
+/// `url` as an error may print it: no `user:password@`, query or fragment.
+fn shown(url: &str) -> String {
+    crate::scrub(url, false)
+}
+
+/// Follows a redirect only to the origin (scheme, host, port) of the URL the
+/// user named, so the `-H` headers and the bearer token are never sent
+/// anywhere else. A redirect to another origin is left as the reply.
+fn same_origin_only() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let previous = attempt.previous();
+        if previous.len() > 10 {
+            return attempt.error("too many redirects");
+        }
+        match previous.first() {
+            Some(first) if first.origin() == attempt.url().origin() => attempt.follow(),
+            _ => attempt.stop(),
+        }
+    })
 }
 
 #[cfg(test)]

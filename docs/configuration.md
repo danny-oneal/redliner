@@ -29,14 +29,14 @@ report:  { ... }  # optional
 
 | key          | type    | default    | notes |
 | ------------ | ------- | ---------- | ----- |
-| `url`        | string  | *required* | full endpoint for GraphQL; base URL for REST (scenario paths are appended); `http://` or `https://`, without `user:password@` (use `auth` or `headers`) |
+| `url`        | string  | *required* | full endpoint for GraphQL; base URL for REST (scenario paths are appended, so a query string or fragment here is an error: put query parameters in the scenario `path`); `http://` or `https://`, without `user:password@` (use `auth` or `headers`) |
 | `protocol`   | enum    | `graphql`  | `graphql` \| `rest` |
 | `timeout`    | duration| `10s`      | per-request timeout |
 | `headers`    | map     | `{}`       | sent on every request; credential values are redacted in `run_manifest.json` (see below) |
 | `auth`       | object  | `none`     | see below; credentials are read from the environment, never the file |
 | `keep_alive` | bool    | `true`     | reuse pooled connections between requests |
 | `max_idle_conns` | int | `10000`    | max idle pooled connections per host; `0` means the default, negative is an error |
-| `http2`      | bool    | `false`    | negotiate HTTP/2 with prior knowledge (cleartext h2c or a known h2 server) |
+| `http2`      | bool    | `false`    | `false`: HTTP/1.1 only, also over HTTPS to a server that offers HTTP/2, so `keep_alive` and `max_idle_conns` apply; `true`: HTTP/2 only, with prior knowledge (cleartext h2c, or `h2` over TLS) |
 | `insecure_tls` | bool  | `false`    | skip TLS certificate verification (`--insecure` / `-k`), for staging or in-cluster services with self-signed certs; covers the harvest probe too, and the run prints a warning when it's on |
 
 `run_manifest.json` records the config with the value of any header whose name
@@ -77,9 +77,9 @@ auth:
 | `duration` | duration | `30s`     | measured attack length (`constant`, `poisson`, `ramp`; an error with `steps`, as is `--duration`) |
 | `warmup`   | duration | `0`       | unmeasured warmup at 10% of the first phase's rate |
 | `ramp`     | object   | —         | `{ from, to }` rates for `profile: ramp` |
-| `steps`    | list     | —         | `[{ rate, duration }, ...]` for `profile: steps` |
+| `steps`    | list     | —         | `[{ rate, duration }, ...]` for `profile: steps`; an error with any other profile |
 | `workers`  | int      | `10`      | initial concurrency (informational) |
-| `max_workers` | int   | `100000`  | hard cap on in-flight requests |
+| `max_workers` | int   | `100000`  | hard cap on in-flight requests, for the whole run (see *Falling behind* below) |
 | `seed`     | int      | `0`       | `0` derives a seed from the wall clock and records it; a fixed value reproduces pacing and sampling exactly: each hit draws its scenario and pool values from its own stream, so worker concurrency can't reorder them (a `sequence` pool hands out the same numbers, though not always to the same hits) |
 
 Rates must be finite. `constant` and each `steps` entry must also satisfy
@@ -88,6 +88,24 @@ exactly at the end is not sent, so a smaller load fires nothing and is
 rejected (`poisson` and `ramp` fire their first hit at once). A load just over
 the line can still miss its only hit by the timer's millisecond resolution;
 the run then fails the `successful_requests` check.
+
+A `steps` phase starts firing when the one before it stops, while that
+phase's last requests are still in flight, so a slow target does not open a
+gap in the load between steps. `max_workers` caps the requests of both
+together.
+
+**Falling behind.** A hit is sent when it is due and a worker is free.
+Latency is measured from when a request is sent, so the time a hit spent
+waiting for a free worker is not in the latency figures. When the cap (or a
+starved load generator) keeps a phase from firing every hit that was due
+before its end, the hits left over are dropped and the run says so on stderr:
+`warning: load fell behind: fired 3466 of 9999 scheduled hits (6533 dropped);
+raise load.max_workers if the load generator, not the target, is the
+bottleneck`. That warning is the signal that it happened: the run applied
+less load than the config asked for, and its latencies leave the waiting out.
+It changes neither the exit code nor the SLO results, and a run stopped with
+Ctrl-C does not print it. A wait the generator catches up from before the
+phase ends drops nothing and is not reported.
 
 ```yaml
 # ramp: climb linearly from 50 to 500 rps over `duration`

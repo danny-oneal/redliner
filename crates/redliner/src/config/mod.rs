@@ -441,10 +441,10 @@ impl Config {
             // Not for a profile that ignores them, so validation can tell a
             // value the user set from a default.
             let reads_rate = matches!(l.profile.as_str(), "constant" | "poisson");
-            if l.rate == 0.0 && l.steps.is_empty() && l.ramp.to == 0.0 && reads_rate {
+            if l.rate == 0.0 && l.ramp.to == 0.0 && reads_rate {
                 l.rate = 200.0;
             }
-            if l.duration.as_std().is_zero() && l.steps.is_empty() && l.profile != "steps" {
+            if l.duration.as_std().is_zero() && l.profile != "steps" {
                 l.duration = ConfigDuration(Duration::from_secs(30));
             }
         }
@@ -510,8 +510,21 @@ impl Config {
 
         if t.url.is_empty() {
             errs.push("target.url is required".into());
-        } else if let Err(e) = parse_target_url("target.url", &t.url) {
-            errs.push(e);
+        } else {
+            match parse_target_url("target.url", &t.url) {
+                // REST appends each request.path to it. Not echoed: a query
+                // string may hold a key.
+                Ok(url)
+                    if t.protocol == Protocol::Rest
+                        && (url.query().is_some() || url.fragment().is_some()) =>
+                {
+                    errs.push("target.url: a query string or fragment is not supported for \
+                               protocol rest; put query parameters in the scenario request.path"
+                        .into());
+                }
+                Ok(_) => {}
+                Err(e) => errs.push(e),
+            }
         }
         check_headers("target.headers", &t.headers, &mut errs);
         if t.max_idle_conns < 0 {
@@ -617,6 +630,13 @@ impl Config {
                     "load.profile {other:?} not supported (constant|poisson|ramp|steps)"
                 )),
             }
+            if !l.steps.is_empty() && matches!(l.profile.as_str(), "constant" | "poisson" | "ramp") {
+                errs.push(format!(
+                    "load.steps is not used by profile {}; \
+                     set load.profile to steps or remove load.steps",
+                    l.profile
+                ));
+            }
         }
 
         if self.scenarios.is_empty() {
@@ -652,6 +672,9 @@ impl Config {
             }
             let ctx = format!("scenario {:?}", s.name);
             check_headers(&format!("{ctx}: request.headers"), &s.request.headers, &mut errs);
+            for (k, v) in &s.request.headers {
+                check_refs(&format!("{ctx}: request.headers {k:?}"), v, &pools, &mut errs);
+            }
             match t.protocol {
                 Protocol::Graphql => {
                     if s.request.query.is_empty() {
@@ -681,9 +704,6 @@ impl Config {
                     check_rest_request(&ctx, &s.request, &mut errs);
                     check_refs(&format!("{ctx}: request.path"), &s.request.path, &pools, &mut errs);
                     check_refs(&format!("{ctx}: request.body"), &s.request.body, &pools, &mut errs);
-                    for (k, v) in &s.request.headers {
-                        check_refs(&format!("{ctx}: request.headers {k:?}"), v, &pools, &mut errs);
-                    }
                     if !s.request.query.is_empty() || !s.request.query_file.is_empty() {
                         errs.push(format!(
                             "scenario {:?}: request.query/query_file are GraphQL fields; protocol is rest",
