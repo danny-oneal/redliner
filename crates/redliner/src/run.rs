@@ -322,7 +322,9 @@ where
             attack_replay(&cfg, t, schedule, &checker, &mut collector, &stop, &mut live).await?,
         ),
     };
-    collector.close();
+    if let Err(e) = collector.close() {
+        eprintln!("warning: results.jsonl is incomplete: {e}");
+    }
     let elapsed = start.elapsed();
     let interrupted = *stop.borrow();
 
@@ -642,7 +644,7 @@ mod tests {
     fn interrupted_summary_labels_each_line_once() {
         let mut out = Vec::new();
         let mut c = Collector::new(None).unwrap();
-        c.close();
+        c.close().unwrap();
         print_summary(&mut out, true, &c, None, &[], Duration::ZERO, Path::new("r")).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("\nrun           : INTERRUPTED (partial results)\n"), "{text}");

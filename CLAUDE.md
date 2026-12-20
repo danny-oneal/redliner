@@ -29,7 +29,7 @@ Three workspace crates. `redliner` → `volley` is a one-way dependency; `redlin
 
 - **`volley`** — protocol- and config-agnostic engine. `Attacker::attack(targeter, pacer, duration, phase)` returns an mpsc receiver of `AttackResult`s; in-flight requests are capped by a semaphore at `max_workers`. The two seams are the `Pacer` trait (`pace(elapsed, hits) -> (wait, stop)`) and the `Targeter` trait (`target(seq, &mut Target)`). Never add config, CLI, or protocol knowledge here.
 - **`redliner`** — `main.rs` is a shim; everything is in the lib. The `compare` subcommand (`compare.rs`, dispatched at the top of `run_with_interrupt`) only reads two finished report dirs; it never fires traffic. The `kube` subcommand (`kube.rs`) bundles the resolved config into a Secret, runs the published image as a Job through a `kubectl` subprocess, and returns the pod's exit code; a new run flag goes in `RunArgs` and works in both places. `run.rs::run_inner` is the pipeline and the best entry point for understanding the flow:
-  1. `config::load_config_file_with` — decode YAML, apply CLI overrides (`cli.rs`), resolve relative file paths against the **config file's directory**, then validate. With no config file, `--url` alone builds a one-scenario REST config in memory (`Args::url_request`) and goes through the same defaults and validation (`config::load_config_with`).
+  1. `config::load_config_file_with` — decode YAML, apply CLI overrides (`cli.rs`), resolve relative file paths against the **config file's directory**, then validate. With no config file, `--url` alone builds a one-scenario REST config in memory (`RunArgs::url_request`) and goes through the same defaults and validation (`config::load_config_with`).
   2. Replay (if `cfg.replay` is set) parses, matches, and schedules the whole log *before* anything else, so a bad log fails early.
   3. `encode::new_encoder` picks GraphQL or REST behind the `Encoder` trait; `data::build_pools` + `data::harvest::run_harvest` fill pools (harvest probes the live service first).
   4. Plan is either `Profile` (`MixTargeter` + weighted `mix.rs` + `phases.rs` pacers, with an unmeasured warmup at 10% rate) or `Replay` (`ScheduleTargeter` + `SchedulePacer` from `replay/`).
@@ -55,7 +55,7 @@ Test-driven: write the failing test first; a bug fix starts with a test that rep
 Use the `rust-skills` skill when writing or reviewing Rust here. Where it conflicts with this file, this file wins (notably: no `cargo fmt`, edition-2021 not 2024 syntax). The rules this codebase already follows:
 
 - Errors: a `thiserror` enum per module (`EncodeError`, `ReplayError`, `ConfigError`, `volley::Error`); `anyhow` only in `run.rs`, mapped to `Exit`. Lowercase messages, `#[source]` on wrapped errors.
-- No `unwrap()` outside tests; a poisoned lock maps to an error rather than panicking (see `MixTargeter::target`).
+- No `unwrap()` outside tests; a poisoned lock is recovered rather than panicking (see `PoissonPacer::pace`).
 - `BTreeMap` for anything that reaches reports or output, so ordering is deterministic.
 - Small, surgical diffs; don't refactor adjacent code. Prefer enums over downcasting, borrowing over cloning.
 

@@ -161,14 +161,21 @@ impl Attacker {
                 }
 
                 // Bound in-flight requests. `acquire_owned` only errors on a
-                // closed semaphore, which never happens here.
+                // closed semaphore, which never happens here. A hit still
+                // waiting for a worker at the deadline is not fired: the loop
+                // asks the pacer again, which ends the attack.
+                let deadline = start + duration;
                 let permit = tokio::select! {
                     p = sem.clone().acquire_owned() => match p {
                         Ok(p) => p,
                         Err(_) => break,
                     },
                     _ = stopped(&mut stop) => break,
+                    _ = tokio::time::sleep_until(deadline.into()) => continue,
                 };
+                if Instant::now() >= deadline {
+                    continue;
+                }
 
                 // A JoinSet keeps every finished task until it is joined.
                 while let Some(done) = workers.try_join_next_with_id() {
@@ -885,6 +892,53 @@ mod tests {
             }
         });
         (format!("http://{addr}/"), seen)
+    }
+
+    /// A constant pacer that records the first time it is asked at or past
+    /// `duration`: when the attack sees its deadline.
+    struct DeadlineProbe {
+        inner: ConstantPacer,
+        duration: Duration,
+        start: Instant,
+        saw_deadline: std::sync::Mutex<Option<Duration>>,
+    }
+
+    impl Pacer for DeadlineProbe {
+        fn pace(&self, elapsed: Duration, hits: u64) -> (Duration, bool) {
+            if elapsed >= self.duration {
+                let mut saw = self.saw_deadline.lock().unwrap();
+                saw.get_or_insert_with(|| self.start.elapsed());
+            }
+            self.inner.pace(elapsed, hits)
+        }
+        fn rate(&self, elapsed: Duration) -> f64 {
+            self.inner.rate(elapsed)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hit_waiting_for_a_worker_never_fires_past_the_deadline() {
+        let (url, _) = spawn_gauge_server(Duration::from_millis(300)).await;
+        let attacker =
+            Attacker::new(AttackerConfig { max_workers: 1, ..cfg(Duration::from_secs(5)) }).unwrap();
+        let duration = Duration::from_millis(100);
+        // Hit 0 fires at 10ms and holds the only worker for 300ms; hit 1,
+        // due at 20ms, is still waiting for it when the deadline passes.
+        let pacer = Arc::new(DeadlineProbe {
+            inner: ConstantPacer { freq: 100, per: Duration::from_secs(1) },
+            duration,
+            start: Instant::now(),
+            saw_deadline: std::sync::Mutex::new(None),
+        });
+        let mut rx = attacker.attack(Arc::new(UrlTargeter { url }), pacer.clone(), duration, "cap".into());
+        let mut n = 0;
+        while rx.recv().await.is_some() {
+            n += 1;
+        }
+        assert_eq!(n, 1, "a hit fired after the deadline");
+        // The attack ends at the deadline, not when the worker frees up.
+        let saw = pacer.saw_deadline.lock().unwrap().expect("pacer never asked at the deadline");
+        assert!(saw < Duration::from_millis(250), "deadline seen at {saw:?}");
     }
 
     #[tokio::test]

@@ -315,7 +315,15 @@ where
     let follow = kubectl.follow(&name);
     tokio::pin!(follow);
     tokio::select! {
-        r = &mut follow => return r,
+        r = &mut follow => {
+            // Without a way to follow the pod, nothing would stop its load.
+            if r.is_err() {
+                if let Err(e) = kubectl.delete(&name).await {
+                    eprintln!("kube: job {name} may still exist: {e}");
+                }
+            }
+            return r;
+        }
         () = stopped(&mut stop) => {}
     }
     kubectl.delete(&name).await?;

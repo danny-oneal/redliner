@@ -11,7 +11,8 @@ use serde_json::Value;
 
 /// Logs each call, saves what `create` reads, and answers `get pods` with
 /// `pod.json`. `logs -f` runs until the Job is deleted if `hang` exists, and
-/// breaks off if `broken` does.
+/// breaks off if `broken` does. `get pods` fails once `logs` has run if
+/// `apidown-after-logs` exists.
 const FAKE_KUBECTL: &str = r#"#!/bin/sh
 echo "$*" >> "$FAKE/calls"
 case "$*" in
@@ -20,8 +21,11 @@ case "$*" in
         cat > "$FAKE/created-$n.json"
         printf uid-1 ;;
     *delete*) touch "$FAKE/deleted" ;;
-    *"get pods"*) cat "$FAKE/pod.json" ;;
+    *"get pods"*)
+        [ -e "$FAKE/apidown" ] && exit 1
+        cat "$FAKE/pod.json" ;;
     *logs*)
+        [ -e "$FAKE/apidown-after-logs" ] && touch "$FAKE/apidown"
         if [ -e "$FAKE/broken" ]; then
             rm "$FAKE/broken"
             exit 1
@@ -162,6 +166,17 @@ fn a_broken_log_stream_is_picked_up_again() {
     }
     let out = interrupt(&fake, "-INT", || fake.dir.join("following").exists());
     assert_eq!(text(&out).0, "pod output\npartial summary\n");
+}
+
+#[test]
+fn losing_track_of_a_running_pod_deletes_the_job() {
+    // The API stops answering once the pod is running: redliner can no
+    // longer tell how the run ends, so it must not leave the load running.
+    let fake = Fake::new("apidown", "kubectl", r#"{"running":{}}"#);
+    std::fs::write(fake.dir.join("apidown-after-logs"), "").unwrap();
+    let out = fake.command(&[]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{:?}", text(&out));
+    assert!(fake.dir.join("deleted").exists(), "{:?}", fake.calls());
 }
 
 #[test]

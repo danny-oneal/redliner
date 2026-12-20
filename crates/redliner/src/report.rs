@@ -95,6 +95,8 @@ pub struct Collector {
     per_phase: BTreeMap<String, Metrics>,
     hist: LatencyHistogram,
     raw: Option<BufWriter<File>>,
+    /// The first failed write to the raw stream, which ends it.
+    raw_error: Option<std::io::Error>,
 }
 
 impl Collector {
@@ -111,6 +113,7 @@ impl Collector {
             per_phase: BTreeMap::new(),
             hist: LatencyHistogram::new(),
             raw,
+            raw_error: None,
         })
     }
 
@@ -121,7 +124,10 @@ impl Collector {
     pub fn add(&mut self, r: &AttackResult, ok: bool, phase: &str, op: Option<&str>) {
         if let Some(w) = self.raw.as_mut() {
             if let Ok(line) = serde_json::to_string(&RawRecord::from(r, phase)) {
-                let _ = writeln!(w, "{line}");
+                if let Err(e) = writeln!(w, "{line}") {
+                    self.raw = None;
+                    self.raw_error = Some(e);
+                }
             }
         }
         self.overall.add_with_success(r, ok);
@@ -137,7 +143,13 @@ impl Collector {
         self.per_phase.entry(phase.to_string()).or_default().add_with_success(r, ok);
     }
 
-    pub fn close(&mut self) {
+    /// Finishes the metrics and flushes the raw stream.
+    ///
+    /// # Errors
+    ///
+    /// The first error writing the raw stream, which is incomplete from that
+    /// record on. The metrics are complete either way.
+    pub fn close(&mut self) -> std::io::Result<()> {
         self.overall.close();
         for m in self.per_op.values_mut() {
             m.close();
@@ -145,9 +157,12 @@ impl Collector {
         for m in self.per_phase.values_mut() {
             m.close();
         }
-        if let Some(w) = self.raw.as_mut() {
-            let _ = w.flush();
+        if let Some(mut w) = self.raw.take() {
+            if let Err(e) = w.flush() {
+                self.raw_error.get_or_insert(e);
+            }
         }
+        self.raw_error.take().map_or(Ok(()), Err)
     }
 
     pub fn overall(&self) -> &Metrics {
@@ -653,7 +668,7 @@ mod tests {
         c.add(&res(404, 1, "http://h/a"), true, "p1", Some("A")); // accepted non-2xx
         c.add(&res(404, 1, "http://h/a"), true, "p1", Some("A"));
         c.add(&res(200, 1, "http://h/b"), false, "p2", Some("B")); // rejected 200
-        c.close();
+        c.close().unwrap();
 
         assert_eq!(c.overall().success, 2.0 / 3.0);
         assert_eq!(c.per_op()["A"].success, 1.0);
@@ -675,7 +690,7 @@ mod tests {
         for _ in 0..7 {
             c.add(&unsent, false, "p1", Some("A"));
         }
-        c.close();
+        c.close().unwrap();
 
         assert_eq!(c.hist.counts.iter().sum::<u64>(), 3, "{}", c.hist.report());
         assert_eq!(c.hist.counts[0], 0, "{}", c.hist.report());
@@ -699,7 +714,7 @@ mod tests {
         let unsent = AttackResult { error: Some("build error".into()), ..res(0, 0, "") };
         let mut c = Collector::new(None).unwrap();
         c.add(&unsent, false, "p1", Some("A"));
-        c.close();
+        c.close().unwrap();
 
         assert!(!c.hist.report().contains("NaN"), "{}", c.hist.report());
         let text = text_summary(c.overall());
@@ -714,7 +729,7 @@ mod tests {
         c.add(&res(200, 1, "http://h/b"), true, "phase1", Some("B"));
         c.add(&res(200, 1, "http://h/a"), true, "phase2", Some("A"));
         c.add(&res(200, 1, "http://h/x"), true, "phase2", None); // matches no op
-        c.close();
+        c.close().unwrap();
 
         assert_eq!(c.overall().requests, 4);
         let ops = c.per_op();
@@ -734,7 +749,7 @@ mod tests {
 
         let mut c = Collector::new(None).unwrap();
         c.add(&res(200, 2, "http://h/a"), true, "phase1", Some("A"));
-        c.close();
+        c.close().unwrap();
         let manifest = RunManifest {
             started_at: utc_rfc3339(SystemTime::now()),
             finished_at: None,
@@ -790,7 +805,7 @@ mod tests {
         fs::create_dir(dir.join("metrics.json")).unwrap();
         fs::create_dir(dir.join("junit.xml")).unwrap();
         let mut c = Collector::new(None).unwrap();
-        c.close();
+        c.close().unwrap();
         let manifest = RunManifest {
             started_at: utc_rfc3339(SystemTime::now()),
             finished_at: None,
@@ -824,7 +839,7 @@ mod tests {
         let one_dir = tmp("one");
         let mut one = Collector::new(None).unwrap();
         one.add(&res(200, 1, "http://h/a"), true, "only", Some("A"));
-        one.close();
+        one.close().unwrap();
         let mf = RunManifest {
             started_at: utc_rfc3339(SystemTime::now()),
             finished_at: None,
@@ -844,7 +859,7 @@ mod tests {
         let mut two = Collector::new(None).unwrap();
         two.add(&res(200, 1, "http://h/a"), true, "p1", Some("A"));
         two.add(&res(200, 1, "http://h/a"), true, "p2", Some("A"));
-        two.close();
+        two.close().unwrap();
         write_reports(&two_dir, &two, &mf).unwrap();
         let v: serde_json::Value =
             serde_json::from_slice(&fs::read(two_dir.join("per_phase.json")).unwrap()).unwrap();
@@ -861,7 +876,7 @@ mod tests {
             r.seq = i;
             c.add(&r, true, "p1", Some("A"));
         }
-        c.close();
+        c.close().unwrap();
         let text = fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
         assert_eq!(lines.len(), 3);
@@ -875,7 +890,7 @@ mod tests {
         r.timestamp = UNIX_EPOCH + Duration::from_nanos(1_700_000_000_123_456_789);
         let mut c = Collector::new(Some(&path)).unwrap();
         c.add(&r, true, "ramp", Some("A"));
-        c.close();
+        c.close().unwrap();
         let rec: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(rec["phase"], "ramp");
         assert_eq!(rec["timestamp_ns"], 1_700_000_000_123_456_789u64);
@@ -883,6 +898,20 @@ mod tests {
         let none_dir = tmp("noraw");
         let _ = Collector::new(None).unwrap();
         assert!(!none_dir.join("results.jsonl").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn raw_stream_write_errors_are_reported() {
+        // Every write to /dev/full fails with "no space left on device".
+        let mut c = Collector::new(Some(Path::new("/dev/full"))).unwrap();
+        for _ in 0..200 {
+            c.add(&res(200, 1, "http://h/a"), true, "p1", Some("A"));
+        }
+        let e = c.close().expect_err("a full disk went unreported");
+        assert_eq!(e.raw_os_error(), Some(28), "{e}");
+        // The metrics are kept in memory and still complete.
+        assert_eq!(c.overall().requests, 200);
     }
 
     #[test]
