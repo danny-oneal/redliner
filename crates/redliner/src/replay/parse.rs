@@ -265,9 +265,14 @@ fn normalize_path(raw: &str) -> Result<String, String> {
     if path.starts_with('/') {
         Ok(path.to_owned())
     } else {
-        // Strip the query and fragment from the reported value: they can carry
-        // secrets and would otherwise land in malformed_examples and the manifest.
+        // Strip the query, fragment and any `user:password@` from the reported
+        // value: they can carry secrets and would otherwise land in
+        // malformed_examples and the manifest.
         let shown = raw.find(['?', '#']).map_or(raw, |i| &raw[..i]);
+        let (scheme, after) = shown.split_once("://").unwrap_or(("", shown));
+        let host_end = after.find('/').unwrap_or(after.len());
+        let after = after[..host_end].rfind('@').map_or(after, |at| &after[at + 1..]);
+        let shown = if scheme.is_empty() { after.to_owned() } else { format!("{scheme}://{after}") };
         Err(format!("path {shown:?} does not start with '/'"))
     }
 }
@@ -456,6 +461,15 @@ mod tests {
             "{:?}",
             t.malformed_examples
         );
+    }
+
+    #[test]
+    fn normalize_path_error_strips_url_credentials() {
+        for raw in ["https://user:pw@host", "http://user:pw@host?t=1", "user:pw@host/a"] {
+            let err = normalize_path(raw).unwrap_err();
+            assert!(!err.contains("pw") && !err.contains("user"), "credentials leaked: {err}");
+            assert!(err.contains("host"), "{err}");
+        }
     }
 
     #[test]

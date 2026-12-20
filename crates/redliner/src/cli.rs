@@ -208,8 +208,11 @@ impl RunArgs {
             let abs = std::env::current_dir()
                 .map(|d| d.join(p))
                 .unwrap_or_else(|_| p.clone());
-            cfg.replay.get_or_insert_with(Default::default).source =
-                abs.to_string_lossy().into_owned();
+            let r = cfg.replay.get_or_insert_with(Default::default);
+            r.source = abs.to_string_lossy().into_owned();
+            // A YAML `format` described the log this one replaces; the
+            // default picks the new log's from its extension.
+            r.format.clear();
         }
         // The knobs tune an existing replay block (from YAML or `--replay`); on
         // their own they must not switch the run into replay mode. When they are
@@ -346,6 +349,18 @@ mod tests {
         assert_eq!(r.speed, 2.0);
         assert_eq!(r.copies, 3);
         assert_eq!(r.on_unmatched, "fail");
+    }
+
+    #[test]
+    fn replay_flag_drops_the_format_of_the_replaced_log() {
+        // The YAML's `format` described its own source; the new log's
+        // extension decides (`har` for `.har`, else `json`).
+        let mut cfg = Config::default();
+        let r = cfg.replay.get_or_insert_with(Default::default);
+        r.source = "a.har".into();
+        r.format = "har".into();
+        Args::parse_from(["redliner", "--replay", "b.jsonl"]).run.apply_overrides(&mut cfg);
+        assert_eq!(cfg.replay.unwrap().format, "");
     }
 
     #[test]
