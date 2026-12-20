@@ -19,13 +19,14 @@ pub struct AttackerConfig {
     pub timeout: Duration,
     /// Nominal/initial concurrency (informational; `max_workers` is the hard cap).
     pub workers: usize,
-    /// Hard cap on in-flight requests.
+    /// Hard cap on in-flight requests, across every attack on the attacker.
     pub max_workers: usize,
     /// Max idle pooled connections per host.
     pub max_idle_conns: usize,
     /// Keep connections alive and pooled between hits.
     pub keep_alive: bool,
-    /// Negotiate HTTP/2 with prior knowledge (h2c / cleartext or ALPN).
+    /// `true`: HTTP/2 only, with prior knowledge (h2c on cleartext, ALPN `h2`
+    /// on TLS). `false`: HTTP/1.1 only.
     pub http2: bool,
     /// Skip TLS certificate and hostname verification (self-signed test
     /// environments). Anyone on the path can then answer for the target.
@@ -49,7 +50,11 @@ impl Default for AttackerConfig {
 /// Fires HTTP requests at a paced rate and streams one [`AttackResult`] per hit.
 pub struct Attacker {
     client: reqwest::Client,
-    cfg: AttackerConfig,
+    /// The in-flight cap, within what tokio can count.
+    max_workers: usize,
+    /// One permit per in-flight hit, shared by every attack on this attacker,
+    /// so attacks that overlap stay under `max_workers` together.
+    sem: Arc<Semaphore>,
 }
 
 impl Attacker {
@@ -63,15 +68,20 @@ impl Attacker {
             // Do not retain idle connections between hits.
             builder = builder.pool_idle_timeout(Some(Duration::ZERO));
         }
-        if cfg.http2 {
-            builder = builder.http2_prior_knowledge();
-        }
+        // Without this reqwest offers both over TLS and a server picks h2.
+        builder = if cfg.http2 {
+            builder.http2_prior_knowledge()
+        } else {
+            builder.http1_only()
+        };
         if cfg.danger_accept_invalid_certs {
             builder = builder.danger_accept_invalid_certs(true);
         }
 
         let client = builder.build().map_err(|e| Error::Build(e.to_string()))?;
-        Ok(Self { client, cfg })
+        // tokio panics on a semaphore, or a channel, with more permits.
+        let max_workers = cfg.max_workers.clamp(1, Semaphore::MAX_PERMITS);
+        Ok(Self { client, max_workers, sem: Arc::new(Semaphore::new(max_workers)) })
     }
 
     /// Spawns the scheduler and returns a receiver that yields one result per hit,
@@ -96,6 +106,11 @@ impl Attacker {
     /// Like [`attack`](Self::attack), but also stops firing as soon as `stop`
     /// turns `true` — even mid-wait. Hits already in flight still complete and
     /// are delivered before the receiver closes.
+    ///
+    /// Firing ends the first time the pacer says stop, is asked at or past
+    /// `duration`, or asks for a wait that reaches it. An attack started then
+    /// on the same attacker takes over without a gap, while this one's
+    /// in-flight hits still count against `max_workers`.
     pub fn attack_until<P, T>(
         &self,
         targeter: Arc<T>,
@@ -108,15 +123,14 @@ impl Attacker {
         P: Pacer + 'static,
         T: Targeter + 'static,
     {
-        let max_workers = self.cfg.max_workers.max(1);
         // At most `max_workers` results can be unsent at once (one per live
         // worker); a buffer >= that keeps sends from blocking under a draining
         // consumer, with headroom for a briefly-stalled one.
-        let buffer = max_workers.saturating_mul(2).max(256);
+        let buffer = self.max_workers.saturating_mul(2).clamp(256, Semaphore::MAX_PERMITS);
         let (tx, rx) = mpsc::channel::<AttackResult>(buffer);
 
         let client = self.client.clone();
-        let sem = Arc::new(Semaphore::new(max_workers));
+        let sem = self.sem.clone();
 
         tokio::spawn(async move {
             let start = Instant::now();
@@ -300,7 +314,7 @@ async fn run_hit<T: Targeter + ?Sized>(
                     seq,
                     code,
                     timestamp: send_ts,
-                    latency: start.elapsed(),
+                    latency: measured(start),
                     bytes_in: body.len() as u64,
                     bytes_out,
                     error: None,
@@ -313,7 +327,7 @@ async fn run_hit<T: Targeter + ?Sized>(
                     seq,
                     code,
                     timestamp: send_ts,
-                    latency: start.elapsed(),
+                    latency: measured(start),
                     bytes_in: 0,
                     bytes_out,
                     error: Some(describe(e)),
@@ -328,7 +342,7 @@ async fn run_hit<T: Targeter + ?Sized>(
             seq,
             code: 0,
             timestamp: send_ts,
-            latency: start.elapsed(),
+            latency: measured(start),
             bytes_in: 0,
             bytes_out,
             error: Some(describe(e)),
@@ -337,6 +351,12 @@ async fn run_hit<T: Targeter + ?Sized>(
             body: Vec::new(),
         },
     }
+}
+
+/// The latency of a hit sent at `start`. Never zero: a zero latency marks a
+/// hit that was never sent ([`AttackResult::was_sent`]).
+fn measured(start: Instant) -> Duration {
+    start.elapsed().max(Duration::from_nanos(1))
 }
 
 /// A transport error as `kind: message: cause: ...`, without the URL (each
@@ -515,6 +535,7 @@ mod tests {
         for r in &results {
             assert!(r.error.is_some(), "expected a transport error");
             assert_eq!(r.code, 0, "transport failure should carry code 0");
+            assert!(r.was_sent(), "a refused connection was still attempted");
         }
     }
 
@@ -807,6 +828,89 @@ mod tests {
         let r = &results[1];
         assert_eq!(r.error.as_deref(), Some("worker panicked: boom"));
         assert_eq!((r.code, r.attack.as_str()), (0, "panic"));
+        // Neither the panicked hit nor the two that failed to build went out.
+        assert!(results.iter().all(|r| !r.was_sent()), "{results:?}");
+    }
+
+    #[test]
+    fn measured_latency_is_never_zero() {
+        // A start in the future reads as zero elapsed, like a clock too
+        // coarse to see the request.
+        let start = Instant::now() + Duration::from_secs(60);
+        assert_eq!(measured(start), Duration::from_nanos(1));
+    }
+
+    #[tokio::test]
+    async fn attack_survives_a_worker_cap_beyond_tokios_permit_limit() {
+        // tokio panics on a semaphore, or a channel, sized past MAX_PERMITS.
+        // At MAX_PERMITS itself only the result buffer (twice the cap) is over.
+        for max_workers in [usize::MAX, Semaphore::MAX_PERMITS] {
+            let attacker =
+                Attacker::new(AttackerConfig { max_workers, ..cfg(Duration::from_secs(5)) }).unwrap();
+            let mut rx = attacker.attack(
+                Arc::new(NoTarget),
+                Arc::new(ThreeHits),
+                Duration::from_secs(30),
+                "cap".to_string(),
+            );
+            let mut n = 0;
+            while rx.recv().await.is_some() {
+                n += 1;
+            }
+            assert_eq!(n, 3, "max_workers {max_workers}");
+        }
+    }
+
+    /// A server that holds each request for `hold` before answering, and
+    /// records the most requests it ever held at once.
+    async fn spawn_gauge_server(hold: Duration) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (open, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let seen = peak.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                let (open, peak) = (open.clone(), peak.clone());
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    peak.fetch_max(open.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    tokio::time::sleep(hold).await;
+                    open.fetch_sub(1, Ordering::SeqCst);
+                    let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(resp).await;
+                });
+            }
+        });
+        (format!("http://{addr}/"), seen)
+    }
+
+    #[tokio::test]
+    async fn max_workers_caps_in_flight_hits_across_overlapping_attacks() {
+        let (url, peak) = spawn_gauge_server(Duration::from_millis(100)).await;
+        let attacker =
+            Attacker::new(AttackerConfig { max_workers: 2, ..cfg(Duration::from_secs(5)) }).unwrap();
+        // Two attacks of three hits at once each: six hits want out together.
+        let mut rxs = Vec::new();
+        for name in ["one", "two"] {
+            rxs.push(attacker.attack(
+                Arc::new(UrlTargeter { url: url.clone() }),
+                Arc::new(ThreeHits),
+                Duration::from_secs(30),
+                name.to_string(),
+            ));
+        }
+        let mut n = 0;
+        for rx in &mut rxs {
+            while let Some(r) = rx.recv().await {
+                assert_eq!(r.code, 200, "{:?}", r.error);
+                n += 1;
+            }
+        }
+        assert_eq!(n, 6);
+        assert_eq!(peak.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

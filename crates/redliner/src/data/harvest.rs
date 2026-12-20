@@ -31,9 +31,11 @@ impl BootstrapClient {
         if !cfg.keep_alive.unwrap_or(true) {
             builder = builder.pool_max_idle_per_host(0);
         }
-        if cfg.http2 {
-            builder = builder.http2_prior_knowledge();
-        }
+        builder = if cfg.http2 {
+            builder.http2_prior_knowledge()
+        } else {
+            builder.http1_only()
+        };
         let client = builder
             .build()
             .map_err(|e| DataError::Http(e.to_string()))?;

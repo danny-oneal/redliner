@@ -5,9 +5,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
-use volley::{Attacker, AttackerConfig, ConstantPacer, Pacer};
+use volley::{AttackResult, Attacker, AttackerConfig, ConstantPacer, Pacer};
 
 use crate::checks::Checker;
 use crate::cli::{Args, Command, ConfigSource, KubeArgs, RunArgs, DEFAULT_CONFIG};
@@ -18,7 +18,7 @@ use crate::encode::{new_encoder, EncodeError, MixTargeter};
 use crate::kube;
 use crate::live::Live;
 use crate::mix::WeightedMix;
-use crate::phases::{build_phases, Phase};
+use crate::phases::{build_phases, unfired, Phase};
 use crate::replay::schedule::Schedule;
 use crate::replay::targeter::{SchedulePacer, ScheduleTargeter};
 use crate::replay::{build_replay, ReplaySummary};
@@ -44,16 +44,46 @@ impl Exit {
     }
 }
 
-/// Adapter: `Attacker::attack` wants a sized pacer, phases hold `Arc<dyn Pacer>`.
-struct DynPacer(Arc<dyn Pacer>);
+/// How a phase stopped firing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PhaseEnd {
+    /// The hits it fired.
+    fired: u64,
+    /// It ran into its deadline, rather than stopping ahead of a hit that
+    /// was only due at or after it. Only then can hits be left unfired.
+    at_deadline: bool,
+}
 
-impl Pacer for DynPacer {
+/// A phase's pacer as its attack sees it. `Attacker::attack` wants a sized
+/// pacer and phases hold `Arc<dyn Pacer>`; this is also where the run learns
+/// that a phase has stopped firing, from the answer that stops it. The
+/// attack's receiver says so only once every in-flight hit is back.
+struct PhasePacer {
+    pacer: Arc<dyn Pacer>,
+    duration: Duration,
+    end: watch::Sender<Option<PhaseEnd>>,
+}
+
+impl Pacer for PhasePacer {
     fn pace(&self, elapsed: Duration, hits: u64) -> (Duration, bool) {
-        self.0.pace(elapsed, hits)
+        let (wait, stop) = self.pacer.pace(elapsed, hits);
+        // The answers `Attacker::attack_until` stops firing on.
+        let left = self.duration.saturating_sub(elapsed);
+        if stop || left.is_zero() || (!wait.is_zero() && wait >= left) {
+            let at_deadline = !stop && left.is_zero();
+            self.end.send_replace(Some(PhaseEnd { fired: hits, at_deadline }));
+        }
+        (wait, stop)
     }
     fn rate(&self, elapsed: Duration) -> f64 {
-        self.0.rate(elapsed)
+        self.pacer.rate(elapsed)
     }
+}
+
+/// How the phase behind `end` stopped firing. `None` if its attack went away
+/// without saying: an interrupt stops it between two answers.
+async fn phase_end(end: &mut watch::Receiver<Option<PhaseEnd>>) -> Option<PhaseEnd> {
+    *end.wait_for(Option::is_some).await.ok()?
 }
 
 fn new_attacker(cfg: &Config) -> Result<Attacker, volley::Error> {
@@ -281,9 +311,10 @@ where
     let mut collector =
         Collector::new(raw.as_deref()).map_err(|e| anyhow::anyhow!("open results.jsonl: {e}"))?;
     let mut live = Live::new(cfg.report.live_stats.unwrap_or_default().as_std());
+    let mut shortfall = 0;
     let fired = match plan {
         Plan::Profile(t, phases) => {
-            start =
+            (start, shortfall) =
                 attack_profile(&cfg, t, &phases, &checker, &mut collector, &stop, &mut live).await?;
             None
         }
@@ -326,6 +357,18 @@ where
                 passed = false;
             }
         }
+    }
+
+    // A profile that could not keep up dropped the hits still due at each
+    // phase's deadline. Nothing is measured on them, so it only warns.
+    if shortfall > 0 && !interrupted {
+        let fired = collector.overall().requests;
+        eprintln!(
+            "warning: load fell behind: fired {fired} of {} scheduled hits \
+             ({shortfall} dropped); raise load.max_workers if the load generator, \
+             not the target, is the bottleneck",
+            fired + shortfall
+        );
     }
 
     // A run where nothing succeeded measured nothing (the target is down, or
@@ -385,8 +428,12 @@ enum Plan {
     Replay(Arc<ScheduleTargeter>, Arc<Schedule>),
 }
 
-/// Warmup, then each phase, all on one attacker so connections carry over.
-/// Returns when the measured phases began.
+/// Warmup, then each phase, all on one attacker so connections carry over
+/// and `load.max_workers` caps the in-flight hits of the whole run. A phase
+/// starts firing when the one before it stops, while that one's hits are
+/// still in flight; every result goes to the phase and scenario that fired it.
+/// Returns when the measured phases began, and how many hits they left
+/// unfired by falling behind their pacers (not counted for an interrupted run).
 async fn attack_profile(
     cfg: &Config,
     targeter: Arc<MixTargeter>,
@@ -395,7 +442,7 @@ async fn attack_profile(
     collector: &mut Collector,
     stop: &watch::Receiver<bool>,
     live: &mut Live,
-) -> anyhow::Result<Instant> {
+) -> anyhow::Result<(Instant, u64)> {
     let attacker = new_attacker(cfg)?;
     // Warmup: uniform, unmeasured, 10% of the first phase's rate.
     let warmup = cfg.load.warmup.as_std();
@@ -409,27 +456,69 @@ async fn attack_profile(
 
     let start = Instant::now();
     live.begin();
-    for (n, ph) in (1..).zip(phases) {
-        if *stop.borrow() {
-            break;
+    // Every started phase forwards its results here, tagged with its index.
+    let (tx, mut rx) = mpsc::channel::<(usize, AttackResult)>(256);
+    let mut tx = Some(tx);
+    let mut started: Vec<(&Phase, Arc<MixTargeter>)> = Vec::new();
+    let mut ends: Vec<Option<PhaseEnd>> = Vec::new();
+    // How the phase now firing ends; each phase that starts brings its own.
+    let (_, mut end) = watch::channel(None);
+    loop {
+        let more = started.len() < phases.len() && !*stop.borrow();
+        if let (Some(out), true) = (&tx, more && ends.len() == started.len()) {
+            let ph = &phases[started.len()];
+            eprintln!("attack: {} for {:?} (nominal {} rps)", ph.name, ph.duration, ph.rate);
+            let targeter = Arc::new(targeter.attack(started.len() as u64 + 1));
+            let (end_tx, end_rx) = watch::channel(None);
+            end = end_rx;
+            let pacer = PhasePacer { pacer: ph.pacer.clone(), duration: ph.duration, end: end_tx };
+            let mut results = attacker.attack_until(
+                targeter.clone(),
+                Arc::new(pacer),
+                ph.duration,
+                ph.name.clone(),
+                stop.clone(),
+            );
+            let (i, out) = (started.len(), out.clone());
+            tokio::spawn(async move {
+                while let Some(r) = results.recv().await {
+                    if out.send((i, r)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            started.push((ph, targeter));
         }
-        eprintln!("attack: {} for {:?} (nominal {} rps)", ph.name, ph.duration, ph.rate);
-        let targeter = Arc::new(targeter.attack(n));
-        let mut rx = attacker.attack_until(
-            targeter.clone(),
-            Arc::new(DynPacer(ph.pacer.clone())),
-            ph.duration,
-            ph.name.clone(),
-            stop.clone(),
-        );
-        while let Some(mut r) = live.recv(&mut rx, &ph.name).await {
-            checker.apply(&mut r);
-            let ok = checker.accepts(&r);
-            live.add(&r, ok);
-            collector.add(&r, ok, &ph.name, targeter.operation(r.seq));
+        if !more {
+            // Nothing else will start: `rx` closes with the last result.
+            tx = None;
+        }
+        let firing = ends.len() < started.len();
+        let name = started.last().map_or("", |(ph, _)| ph.name.as_str());
+        tokio::select! {
+            // First, so the next phase starts at once, and so the last
+            // phase's end is read before its results run out.
+            biased;
+            e = phase_end(&mut end), if firing => ends.push(e),
+            r = live.recv(&mut rx, name) => {
+                let Some((i, mut r)) = r else { break };
+                let (ph, targeter) = &started[i];
+                checker.apply(&mut r);
+                let ok = checker.accepts(&r);
+                live.add(&r, ok);
+                collector.add(&r, ok, &ph.name, targeter.operation(r.seq));
+            }
         }
     }
-    Ok(start)
+    let mut dropped = 0;
+    if !*stop.borrow() {
+        for ((ph, _), end) in started.iter().zip(&ends) {
+            if let Some(PhaseEnd { fired, at_deadline: true }) = *end {
+                dropped += unfired(ph.pacer.as_ref(), ph.duration, fired);
+            }
+        }
+    }
+    Ok((start, dropped))
 }
 
 /// One attacker that fires each scheduled hit at its offset, attributing
@@ -559,6 +648,38 @@ mod tests {
         assert!(text.contains("\nrun           : INTERRUPTED (partial results)\n"), "{text}");
         let status: Vec<&str> = text.lines().filter(|l| l.starts_with("status ")).collect();
         assert_eq!(status, ["status        : none"], "{text}");
+    }
+
+    #[test]
+    fn phase_pacer_reports_the_answer_that_stops_the_firing() {
+        let ms = Duration::from_millis;
+        let phase = || {
+            let (end, seen) = watch::channel(None);
+            // 10 rps: hits due at 100ms, 200ms, ...
+            let pacer = Arc::new(ConstantPacer::from_rate(10.0));
+            (PhasePacer { pacer, duration: ms(300), end }, seen)
+        };
+
+        // Waits and hits inside the phase say nothing; the wait that reaches
+        // the deadline (hit 2 is due at it) ends the phase on time.
+        let (p, seen) = phase();
+        assert_eq!(p.pace(ms(0), 0), (ms(100), false));
+        assert_eq!(p.pace(ms(100), 0), (Duration::ZERO, false));
+        assert_eq!(p.pace(ms(250), 1), (Duration::ZERO, false));
+        assert_eq!(*seen.borrow(), None);
+        assert_eq!(p.pace(ms(250), 2), (ms(50), false));
+        assert_eq!(*seen.borrow(), Some(PhaseEnd { fired: 2, at_deadline: false }));
+
+        // Asked at the deadline with a hit still due: it ran out of time.
+        let (p, seen) = phase();
+        assert_eq!(p.pace(ms(300), 1), (Duration::ZERO, false));
+        assert_eq!(*seen.borrow(), Some(PhaseEnd { fired: 1, at_deadline: true }));
+
+        // A pacer that stops by itself ends the phase wherever it is.
+        let (end, seen) = watch::channel(None);
+        let done = PhasePacer { pacer: Arc::new(ConstantPacer::from_rate(0.0)), duration: ms(300), end };
+        assert!(done.pace(ms(300), 0).1);
+        assert_eq!(*seen.borrow(), Some(PhaseEnd { fired: 0, at_deadline: false }));
     }
 
     #[test]

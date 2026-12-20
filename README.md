@@ -174,7 +174,7 @@ one request to benchmark. `redliner compare` compares two finished runs (see
 | `--url`       | `target.url`   | with no config file, the endpoint to benchmark |
 | `--method`    | —              | method of the `--url` request (no config file only; default `GET`) |
 | `--body`      | —              | body of the `--url` request (no config file only) |
-| `-H`, `--header` | `target.headers` | `"Name: value"`, repeatable; adds to the file's headers |
+| `-H`, `--header` | `target.headers` | `"Name: value"`, repeatable; adds to the file's headers, replacing one of the same name (case ignored) |
 | `--rate`      | `load.rate`    | requests per second (not with `ramp` or `steps`) |
 | `--duration`  | `load.duration`| Go-style duration, e.g. `30s`, `2m` (not with `steps`) |
 | `--warmup`    | `load.warmup`  | Go-style duration                       |

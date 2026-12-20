@@ -41,4 +41,4 @@ mimalloc = { version = "0.1.52", default-features = false }
 [dev-dependencies]
 # The HTTPS mock behind the target.insecure_tls tests; already in the tree
 # through reqwest's rustls.
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"] }

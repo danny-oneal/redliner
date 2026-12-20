@@ -125,7 +125,10 @@ impl Collector {
             }
         }
         self.overall.add_with_success(r, ok);
-        self.hist.add(r.latency);
+        // A hit that was never sent has no latency to record.
+        if r.was_sent() {
+            self.hist.add(r.latency);
+        }
         if let Some(op) = op {
             if !op.is_empty() {
                 self.per_op.entry(op.to_string()).or_default().add_with_success(r, ok);
@@ -657,6 +660,51 @@ mod tests {
         assert_eq!(c.per_op()["B"].success, 0.0);
         assert_eq!(c.per_phase["p1"].success, 1.0);
         assert_eq!(c.per_phase["p2"].success, 0.0);
+    }
+
+    #[test]
+    fn collector_keeps_unsent_hits_out_of_every_latency_view() {
+        use crate::config::{ConfigDuration, SloConfig};
+        // Three responses at 200ms and seven hits whose request could not be
+        // built: counted as sent, the zeros would put p50 at 0.
+        let unsent = AttackResult { error: Some("build error".into()), ..res(0, 0, "") };
+        let mut c = Collector::new(None).unwrap();
+        for _ in 0..3 {
+            c.add(&res(200, 200, "http://h/a"), true, "p1", Some("A"));
+        }
+        for _ in 0..7 {
+            c.add(&unsent, false, "p1", Some("A"));
+        }
+        c.close();
+
+        assert_eq!(c.hist.counts.iter().sum::<u64>(), 3, "{}", c.hist.report());
+        assert_eq!(c.hist.counts[0], 0, "{}", c.hist.report());
+        for m in [c.overall(), &c.per_op()["A"], &c.per_phase["p1"]] {
+            assert_eq!(m.latencies.p50, Duration::from_millis(200));
+            assert_eq!(m.latencies.min, Duration::from_millis(200));
+            // Still requests, failures and "no response" statuses.
+            assert_eq!((m.requests, m.success), (10, 0.3));
+            assert_eq!(status_classes(&m.status_codes), "2xx 3, no response 7");
+        }
+
+        // A latency SLO is judged on the hits that were sent.
+        let slos = SloConfig { p50: ConfigDuration(Duration::from_millis(100)), ..Default::default() };
+        let verdicts = crate::slo::evaluate(&slos, c.overall());
+        assert_eq!(verdicts[0].observed, "200ms");
+        assert!(!verdicts[0].passed, "{verdicts:?}");
+    }
+
+    #[test]
+    fn collector_with_nothing_sent_reports_zero_latencies() {
+        let unsent = AttackResult { error: Some("build error".into()), ..res(0, 0, "") };
+        let mut c = Collector::new(None).unwrap();
+        c.add(&unsent, false, "p1", Some("A"));
+        c.close();
+
+        assert!(!c.hist.report().contains("NaN"), "{}", c.hist.report());
+        let text = text_summary(c.overall());
+        assert!(text.contains("p50        : 0ns\n"), "{text}");
+        assert!(text.contains("status     : no response 1\n"), "{text}");
     }
 
     #[test]

@@ -55,11 +55,7 @@ impl Live {
 
     /// The next result from `rx`, printing a progress line whenever the
     /// interval elapses while waiting for it.
-    pub async fn recv(
-        &mut self,
-        rx: &mut mpsc::Receiver<AttackResult>,
-        phase: &str,
-    ) -> Option<AttackResult> {
+    pub async fn recv<T>(&mut self, rx: &mut mpsc::Receiver<T>, phase: &str) -> Option<T> {
         loop {
             let now = tokio::select! {
                 r = rx.recv() => return r,

@@ -27,8 +27,23 @@ const METHODS: [&str; 6] = ["get", "head", "post", "put", "patch", "delete"];
 /// One scenario per operation, in path order.
 pub fn draft(doc: &Value, opts: &OpenapiOpts) -> Result<Draft, ImportError> {
     let ver = version(doc)?;
-    let url = base_url(doc, ver, opts.spec_url.as_ref(), opts.base_url.as_deref())?;
+    let mut url = base_url(doc, ver, opts.spec_url.as_ref(), opts.base_url.as_deref())?;
+    // redliner appends each path to a rest target.url, so rejects one with a
+    // query string or fragment.
+    let query = url.find(['?', '#']);
+    if let Some(at) = query {
+        url.truncate(at);
+        url.truncate(url.trim_end_matches('/').len());
+    }
     let mut d = Draft::new(opts.source.clone(), url, Protocol::Rest);
+    if query.is_some() {
+        // Not echoed: a query string can hold a key.
+        d.notes.push(
+            "the base URL's query string or fragment was not written (target.url cannot carry one); \
+             add its query parameters to each scenario's path"
+                .into(),
+        );
+    }
     let declared = |v: Option<&Value>| {
         v.is_some_and(|v| {
             v.as_array().is_some_and(|a| !a.is_empty()) || v.as_object().is_some_and(|o| !o.is_empty())
@@ -379,6 +394,32 @@ mod tests {
         assert_eq!(count(&petstore3(), false), 3);
         assert_eq!(count(&petstore3(), true), 5);
         assert_eq!(count(&petstore2(), false), 2);
+    }
+
+    #[test]
+    fn a_base_urls_query_and_fragment_are_dropped_with_a_note() {
+        // redliner rejects a rest target.url that has either.
+        let doc = |server: &str| {
+            json!({"openapi": "3.0.0", "servers": [{"url": server}], "paths": {"/ping": {"get": {"operationId": "ping"}}}})
+        };
+        let note = "the base URL's query string or fragment was not written (target.url cannot carry one); \
+                    add its query parameters to each scenario's path"
+            .to_string();
+        let cases = [
+            ("https://api.example.com/v1/?api_key=S3CRET#anch0r", None, "https://api.example.com/v1"),
+            ("https://api.example.com#anch0r", None, "https://api.example.com"),
+            ("http://unused", Some("http://h/api?api_key=S3CRET"), "http://h/api"),
+        ];
+        for (server, base, want) in cases {
+            let o = OpenapiOpts { base_url: base.map(String::from), ..opts(false) };
+            let d = draft(&doc(server), &o).unwrap();
+            let yaml = render(&d);
+            assert_eq!(assert_contract(&yaml).target.url, want);
+            assert!(!yaml.contains("S3CRET") && !yaml.contains("anch0r"), "{yaml}");
+            assert!(d.notes.contains(&note), "{:?}", d.notes);
+        }
+        let d = draft(&doc("https://api.example.com/v1"), &opts(false)).unwrap();
+        assert!(!d.notes.contains(&note), "{:?}", d.notes);
     }
 
     #[test]

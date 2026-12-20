@@ -645,6 +645,31 @@ fn target_url_must_be_http_or_https() {
 const REST_HEAD: &str = "target:\n  url: http://x\n  protocol: rest\n";
 
 #[test]
+fn rest_target_url_with_a_query_or_fragment_rejected() {
+    // Scenario paths are appended to target.url: "http://x/api?v=2" with the
+    // path /items requested /api?v=2/items.
+    for url in ["http://x/api?v=2", "http://x/api?", "http://x/api#top", "http://x?key=s3cret#top"] {
+        let y = format!(
+            "target:\n  url: '{url}'\n  protocol: rest\nscenarios:\n  - {{name: a, weight: 1, request: {{path: /items}}}}\n"
+        );
+        let t = err_text(load_str(&y));
+        assert!(
+            t.contains(
+                "target.url: a query string or fragment is not supported for protocol rest; \
+                 put query parameters in the scenario request.path"
+            ),
+            "{url}: {t}"
+        );
+        assert!(!t.contains("s3cret"), "the URL is not echoed: {t}");
+    }
+    // The base path alone is fine, and so is the query in the scenario path.
+    let y = "target:\n  url: http://x/api/\n  protocol: rest\nscenarios:\n  - {name: a, weight: 1, request: {path: '/items?v=2'}}\n";
+    load_str(y).unwrap();
+    // GraphQL sends everything to target.url and joins its ?op= tag with &.
+    load_str(&format!("target:\n  url: http://x/graphql?tenant=t1\n{ONE_GQL}")).unwrap();
+}
+
+#[test]
 fn rest_paths_must_start_with_a_slash() {
     // Appended to target.url as is: "products/1" would request http://xproducts/1.
     let y = format!(
@@ -710,6 +735,19 @@ fn placeholders_must_name_a_pool() {
     ] {
         assert!(t.contains(want), "{want}: {t}");
     }
+}
+
+#[test]
+fn graphql_header_placeholders_must_name_a_pool() {
+    // Only REST headers were checked: a typo passed --validate, then every
+    // hit failed with "build error: unknown pool typo".
+    let y = format!(
+        "{GQL_HEAD}data:\n  pools:\n    ids: {{type: range, min: 1, max: 9}}\n\
+         scenarios:\n  - {{name: Q, weight: 1, request: {{query: q, headers: {{X-Id: '{{{{typo}}}}', X-Ok: 'id-{{{{ids}}}}'}}}}}}\n"
+    );
+    let t = err_text(load_str(&y));
+    assert!(t.contains("scenario \"Q\": request.headers \"X-Id\": unknown pool \"typo\""), "{t}");
+    assert!(!t.contains("\"X-Ok\""), "a known pool resolves: {t}");
 }
 
 #[test]
@@ -814,6 +852,53 @@ fn rate_and_duration_unused_by_the_profile_rejected() {
     assert!(!t.contains("load.rate") && !t.contains("load.duration ("), "{t}");
     let t = err_text(with_load("profile: ramp"));
     assert!(!t.contains("load.rate"), "{t}");
+}
+
+#[test]
+fn steps_left_under_another_profile_rejected() {
+    // They were ignored, and with no load.duration they also kept it from
+    // being defaulted: the run then fired nothing.
+    for (profile, rest) in [
+        ("constant", "rate: 100"),
+        ("poisson", "rate: 100"),
+        ("ramp", "ramp: {from: 1, to: 50}"),
+    ] {
+        let steps = "steps: [{rate: 5, duration: 1s}]";
+        for load in [
+            format!("profile: {profile}, {rest}, {steps}"),
+            format!("profile: {profile}, {rest}, duration: 10s, {steps}"),
+        ] {
+            let t = err_text(with_load(&load));
+            assert!(
+                t.contains(&format!(
+                    "load.steps is not used by profile {profile}; \
+                     set load.profile to steps or remove load.steps"
+                )),
+                "{load}: {t}"
+            );
+            // The only problem: load.duration is defaulted all the same.
+            assert_eq!(t.matches("\n  - ").count(), 1, "{load}: {t}");
+        }
+        // Without the steps load.duration is defaulted, even from an explicit
+        // 0s, so a valid config never paces one of these profiles for 0s.
+        for duration in ["", ", duration: 0s"] {
+            let c = with_load(&format!("profile: {profile}, {rest}{duration}")).unwrap();
+            assert_eq!(c.load.duration.as_std(), Duration::from_secs(30), "{profile}{duration}");
+        }
+    }
+    // No profile means poisson, and the steps keep neither default away: a
+    // "load.rate must be > 0" beside this error would point the wrong way.
+    match with_load("steps: [{rate: 5, duration: 1s}]") {
+        Err(ConfigError::Invalid { errors, .. }) => assert_eq!(
+            errors,
+            ["load.steps is not used by profile poisson; \
+              set load.profile to steps or remove load.steps"]
+        ),
+        other => panic!("expected one validation error, got {other:?}"),
+    }
+    // The steps profile is the one that reads them.
+    let t = err_text(with_load("profile: steps"));
+    assert!(!t.contains("load.steps is not used"), "{t}");
 }
 
 /// `configs/` holds one directory per example, each with its `redliner.yaml`
