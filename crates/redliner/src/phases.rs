@@ -72,8 +72,10 @@ pub fn build_phases(load: &LoadConfig) -> Result<Vec<Phase>, PhaseError> {
 
 /// How close to its deadline a phase may leave a hit unfired and still have
 /// kept up. The scheduler wakes for a hit a moment after it is due, and for a
-/// hit due just before the deadline that moment can fall past it.
-const DEADLINE_SLACK: Duration = Duration::from_millis(1);
+/// hit due just before the deadline that moment can fall past it. On a busy
+/// machine the moment runs to a few milliseconds, so one hit due in the last
+/// one or two used to be reported as the load falling behind.
+const DEADLINE_SLACK: Duration = Duration::from_millis(10);
 
 /// The hits a phase that ran into its deadline after `fired` hits left
 /// unfired: the ones its pacer had due before `duration` was up (a hit due
@@ -112,11 +114,23 @@ mod tests {
     }
 
     #[test]
-    fn unfired_forgives_hits_due_in_the_last_millisecond() {
-        // Hit 9,995 (0-based) is due at 1.9992s, hit 9,994 at 1.999s.
+    fn unfired_forgives_hits_due_in_the_last_ten_milliseconds() {
+        // Hit 9,950 (0-based) is due at 1.9902s, hit 9,949 at 1.99s.
         let p = ConstantPacer::from_rate(5000.0);
-        assert_eq!(unfired(&p, Duration::from_secs(2), 9995), 0);
-        assert_eq!(unfired(&p, Duration::from_secs(2), 9994), 5);
+        assert_eq!(unfired(&p, Duration::from_secs(2), 9950), 0);
+        assert_eq!(unfired(&p, Duration::from_secs(2), 9949), 50);
+        // A scheduler a few milliseconds late for the last hit has kept up:
+        // at 300 rps for 1s, hit 298 is due 3.3ms before the end.
+        let p = ConstantPacer::from_rate(300.0);
+        assert_eq!(unfired(&p, Duration::from_secs(1), 298), 0);
+    }
+
+    #[test]
+    fn unfired_counts_a_ramp_exactly() {
+        // 1 to 21 rps over 10s schedules 109 hits; the 110th is due at 10s.
+        let p = volley::LinearPacer { start_freq: 1.0, slope_per_sec: 2.0 };
+        assert_eq!(unfired(&p, Duration::from_secs(10), 100), 9);
+        assert_eq!(unfired(&p, Duration::from_secs(10), 109), 0);
     }
 
     #[test]

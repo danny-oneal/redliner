@@ -1707,8 +1707,8 @@ async fn e2e_profile_that_falls_behind_warns_and_keeps_its_exit_code() {
 async fn e2e_profile_that_keeps_up_does_not_warn() {
     let mock = spawn_mock().await;
     let dir = tempdir("profile-keeps-up");
-    // Every profile's last hit is due 5ms or more before its deadline (the
-    // poisson seed draws it 33ms before), so a busy machine has room to fire it.
+    // A hit due in a phase's last 10ms that a busy machine fails to fire is
+    // not reported, so these runs keep up even on a loaded CI runner.
     for load in [
         "{ profile: constant, rate: 100, duration: 500ms }",
         "{ profile: poisson, rate: 100, duration: 500ms, seed: 2 }",

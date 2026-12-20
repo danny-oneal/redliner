@@ -80,12 +80,11 @@ impl Pacer for LinearPacer {
     fn pace(&self, elapsed: Duration, hits: u64) -> (Duration, bool) {
         let (a, s) = (self.start_freq, self.slope_per_sec);
         let t = elapsed.as_secs_f64();
-        // Expected hits by now: integral of the rate, a*t + s*t^2/2.
-        let expected = a * t + 0.5 * s * t * t;
-        if (hits as f64) < expected {
-            return (Duration::ZERO, false);
-        }
-        // Solve a*x + s*x^2/2 = hits + 1 for the time x of the next hit.
+        // Hit number `hits` is due when the integral of the rate, a*x + s*x^2/2,
+        // reaches hits + 1, as with `ConstantPacer`. Solve for that time x
+        // rather than comparing the integral at `t` with `hits`: after a hit
+        // fires at x the integral rounds to just above hits + 1, and the next
+        // hit would fire at once, so hits went out in pairs.
         let target = hits as f64 + 1.0;
         let next = if s.abs() < f64::EPSILON {
             if a <= 0.0 {
@@ -268,6 +267,22 @@ mod tests {
         }
         // integral = 50*10 + 0.5*45*100 = 2750
         assert!((2745..=2755).contains(&hits), "hits = {hits}");
+    }
+
+    #[test]
+    fn linear_pacer_fires_one_hit_per_slot() {
+        // Hit k is due when the integral reaches k + 1, as with
+        // `ConstantPacer`: 10 + 0.5 * 2 * 100 = 110 hits in 10s, the last
+        // one due exactly at the end, so 109 fire, each at its own time.
+        let p = LinearPacer { start_freq: 1.0, slope_per_sec: 2.0 };
+        let times = fire_times(&p, Duration::from_secs(10));
+        for w in times.windows(2) {
+            assert!(w[0] < w[1], "two hits at {:?}", w[1]);
+        }
+        assert_eq!(times.len(), 109);
+        // A flat ramp paces like a constant rate.
+        let flat = fire_times(&LinearPacer { start_freq: 2.5, slope_per_sec: 0.0 }, Duration::from_secs(10));
+        assert_eq!(flat.len(), 24);
     }
 
     #[test]
