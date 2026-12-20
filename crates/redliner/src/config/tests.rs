@@ -815,3 +815,18 @@ fn rate_and_duration_unused_by_the_profile_rejected() {
     let t = err_text(with_load("profile: ramp"));
     assert!(!t.contains("load.rate"), "{t}");
 }
+
+/// `configs/` holds one directory per example, each with its `redliner.yaml`
+/// and the files that config names beside it.
+#[test]
+fn example_configs_each_have_their_own_directory() {
+    let configs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs");
+    let mut loaded = 0;
+    for entry in std::fs::read_dir(&configs).unwrap() {
+        let path = entry.unwrap().path();
+        assert!(path.is_dir(), "{} is outside an example directory", path.display());
+        load_config_file(&path.join("redliner.yaml")).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        loaded += 1;
+    }
+    assert!(loaded >= 3, "only {loaded} example configs");
+}

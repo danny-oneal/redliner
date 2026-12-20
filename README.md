@@ -97,19 +97,19 @@ redliner --url https://api.example.com/orders --method POST --body '{"sku":"A1"}
 redliner --url https://api.example.com/health --slo-p95 200ms --slo-success-rate 0.995
 
 # GraphQL catalog server
-redliner --config configs/graphql-catalog.yaml
+redliner --config configs/graphql-catalog/redliner.yaml
 
 # REST API, stepped rates to find the throughput knee
-redliner --config configs/rest-example.yaml
+redliner --config configs/rest-example/redliner.yaml
 
 # CI: validate a config without firing any traffic
-redliner --config configs/rest-example.yaml --validate
+redliner --config configs/rest-example/redliner.yaml --validate
 
 # Override a few knobs without editing the file
-redliner --config configs/rest-example.yaml --rate 500 --duration 2m
+redliner --config configs/rest-example/redliner.yaml --rate 500 --duration 2m
 
 # Replay a production log at 2x speed (see "Production-log replay" below)
-redliner --config configs/replay-example.yaml --replay prod.jsonl --speed 2
+redliner --config configs/replay-example/redliner.yaml --replay prod.jsonl --speed 2
 
 # Any of the above from inside a Kubernetes cluster (see "Run in K3s" below)
 redliner kube --url http://my-svc/health --rate 50 --duration 30s
@@ -314,7 +314,7 @@ serves both. Unmatched entries are skipped (or fail the run with `--strict`);
 malformed lines are skipped and counted. `redliner --validate` previews the
 match counts without firing traffic. See
 [docs/configuration.md](docs/configuration.md#replay) and
-[`configs/replay-example.yaml`](configs/replay-example.yaml).
+[`configs/replay-example/redliner.yaml`](configs/replay-example/redliner.yaml).
 
 ## Reports
 
@@ -388,7 +388,7 @@ and rate.
 
 ```yaml
 # GitHub Actions
-- run: redliner --config configs/rest-example.yaml
+- run: redliner --config configs/rest-example/redliner.yaml
   # a non-zero exit fails the job on an SLO violation;
   # upload reports/latest/junit.xml to surface SLOs as test results
 
@@ -421,7 +421,7 @@ GitOps.
 make test     # cargo test --workspace
 make lint     # cargo clippy --workspace --all-targets -- -D warnings
 make build    # release binary
-make run CONFIG=configs/rest-example.yaml
+make run CONFIG=configs/rest-example/redliner.yaml
 ```
 
 See **[CONTRIBUTING.md](CONTRIBUTING.md)** for the workflow and conventions,

@@ -658,8 +658,8 @@ mod tests {
     #[test]
     fn example_configs_survive_the_round_trip() {
         let configs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../configs");
-        for name in ["graphql-catalog.yaml", "replay-example.yaml", "rest-example.yaml"] {
-            let mut want = load_config_file(&configs.join(name)).unwrap();
+        for name in ["graphql-catalog", "replay-example", "rest-example"] {
+            let mut want = load_config_file(&configs.join(name).join("redliner.yaml")).unwrap();
             let pod = tempdir(name);
             let mut got = reload(&Bundle::new(want.clone()).unwrap(), &pod);
             for c in [&mut want, &mut got] {

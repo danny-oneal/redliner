@@ -1,11 +1,11 @@
 # Production-log replay example (GraphQL).
-# Replays configs/replay-sample.jsonl: each log line is matched to a scenario
+# Replays configs/replay-example/replay-sample.jsonl: each log line is matched to a scenario
 # by its `operation`, then fired in log order at the log's own pace. Request
 # values still come from the data pools below, not from the log.
 #
 # One file serves both modes: `weight` is ignored in replay mode and `match` in
 # profile mode. Without a `replay` block, `--replay <log>` switches it on:
-#   redliner --config configs/replay-example.yaml --replay prod.jsonl --speed 2
+#   redliner --config configs/replay-example/redliner.yaml --replay prod.jsonl --speed 2
 version: 1
 
 target:

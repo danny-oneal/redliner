@@ -235,7 +235,7 @@ copies, seed), then repeats the block in the final summary and stores it under
 `replay` in `run_manifest.json`:
 
 ```
-replay: configs/replay-sample.jsonl
+replay: configs/replay-example/replay-sample.jsonl
   events        : 20 parsed, 0 malformed, 0 outside window
   matching      : 16 matched, 4 unmatched
   hits          : 16

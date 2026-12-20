@@ -22,6 +22,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   replaces. `make k3s-dev-image` loads an unreleased build into a local K3s.
 
 ### Changed
+- Each example config now has its own directory under `configs/`, with the
+  files it names beside it: `configs/rest-example/redliner.yaml`, and so on.
+  Update paths in scripts that pass `--config configs/<name>.yaml`.
 - The container image stops on `SIGINT`, so `docker stop` ends a run like
   Ctrl-C does, with a partial summary, instead of after a 10s timeout without one.
 - Library API: the run flags moved from `Args` to `Args::run` (`RunArgs`).
