@@ -75,7 +75,7 @@ auth:
 | `profile`  | enum     | `poisson` | `constant` \| `poisson` \| `ramp` \| `steps` |
 | `rate`     | float    | `200`     | requests per second (`constant`, `poisson`; an error with `ramp` or `steps`, as is `--rate`); fractional rates such as `0.5` or `2.7` are honoured |
 | `duration` | duration | `30s`     | measured attack length (`constant`, `poisson`, `ramp`; an error with `steps`, as is `--duration`) |
-| `warmup`   | duration | `0`       | unmeasured warmup at 10% of the first phase's rate |
+| `warmup`   | duration | `0`       | unmeasured warmup at 10% of the first phase's rate (for `ramp`, of `ramp.to`) |
 | `ramp`     | object   | —         | `{ from, to }` rates for `profile: ramp` |
 | `steps`    | list     | —         | `[{ rate, duration }, ...]` for `profile: steps`; an error with any other profile |
 | `workers`  | int      | `10`      | initial concurrency (informational) |
@@ -105,7 +105,9 @@ bottleneck`. That warning is the signal that it happened: the run applied
 less load than the config asked for, and its latencies leave the waiting out.
 It changes neither the exit code nor the SLO results, and a run stopped with
 Ctrl-C does not print it. A wait the generator catches up from before the
-phase ends drops nothing and is not reported.
+phase ends drops nothing and is not reported, and neither are hits that were
+due in a phase's last 10ms: a busy machine can wake that late for them. A hit
+still waiting for a free worker when its phase ends is dropped, not sent late.
 
 ```yaml
 # ramp: climb linearly from 50 to 500 rps over `duration`
@@ -134,7 +136,7 @@ Without either, the run is a normal profile run and every `match` is ignored.
 | key            | type     | default     | notes |
 | -------------- | -------- | ----------- | ----- |
 | `source`       | string   | *required*  | the log file; a relative path resolves against the config file's directory (a relative `--replay` path resolves against the current directory) |
-| `format`       | enum     | inferred    | `json` \| `har`; inferred from the extension: `.har` is `har`, anything else is `json` (JSON lines) |
+| `format`       | enum     | inferred    | `json` \| `har`; inferred from the extension: `.har` is `har`, anything else is `json` (JSON lines). `--replay` drops a `format` set in the file and infers the new log's |
 | `window`       | object   | —           | `{ start, end }` RFC3339 timestamps; replay only entries in the half-open range `[start, end)`; `start` must be before `end` |
 | `speed`        | float    | `1.0`       | time compression: every gap is divided by `speed`, so `2.0` replays twice as fast. Must be > 0 |
 | `copies`       | int      | `1`         | amplification: overlay `copies` copies of the log (see below). Must be > 0 |
@@ -227,8 +229,9 @@ Replay paces from the log, so `load.profile`, `rate`, `duration`, `warmup`,
 field); the `--rate`, `--duration`, and `--warmup` flags map onto those fields
 and are rejected the same way. `load.workers`, `load.max_workers`, and
 `load.seed` still apply: the same config, log, and `seed` give the same
-schedule and the same request values for every request, regardless of
-concurrency.
+schedule and the same `list`, `range` and `uuid` values for every request,
+regardless of concurrency. `sequence` and `timestamp` pools and harvested
+values are not drawn from the seed.
 
 The `--speed`, `--copies`, and `--strict` flags only tune an existing replay
 run; passing any of them without `--replay <log>` or a `replay` block in the
@@ -330,8 +333,9 @@ too, on that probe only, over the target's.
 ### `data.harvest`
 
 A list of probe requests run once, before the attack. Each extracts values by
-JSON path and appends them into the named pools (creating a pool, or adding to
-an existing one). A path segment ending in `[]` fans out across an array, and a
+JSON path into the named pools: it adds them to a `list` pool of that name,
+creates the pool if there is none, and replaces any other kind of pool
+(`range`, `uuid`, `sequence`, ...) with a list of the harvested values. A path segment ending in `[]` fans out across an array, and a
 bare `[]` fans out across the response itself when it is a top-level array
 (`"[].sku"`). If a path matches nothing, or doesn't fit the response, the run
 fails with the pool and path named.

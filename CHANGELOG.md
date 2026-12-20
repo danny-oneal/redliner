@@ -30,6 +30,39 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   body, `(String, Url)`.
 
 ### Fixed
+- A `ramp` fires one hit per slot of its schedule. Its hits went out in pairs,
+  two at once, so a ramp hit the target in bursts and fired about as many
+  hits as its rate called for only by firing each pair early. A ramp's
+  `load fell behind` count was also one too high.
+- A hit still waiting for a free worker (`load.max_workers`) when its phase
+  ends is dropped and counted in the `load fell behind` warning. It used to be
+  sent once a worker came free, after the phase had ended, and the next
+  `steps` phase started only then.
+- The `load fell behind` warning no longer fires for a hit due in a phase's
+  last 10ms, which a busy machine can wake too late to send: a healthy
+  `poisson` run on a loaded CI runner printed `fired 284 of 285 scheduled
+  hits (1 dropped)`.
+- A failed write to `results.jsonl` (a full disk, say) prints
+  `warning: results.jsonl is incomplete: ...`. The file used to stop short
+  without a word. The metrics, reports and exit code are unaffected.
+- `--replay <log>` infers the log's format from its extension. A `format: har`
+  in the config's `replay` block was kept, so `--replay b.jsonl` parsed the
+  JSONL log as HAR and exited 2.
+- A malformed replay `path` such as `https://user:pw@host` no longer prints
+  the `user:pw@` in its error, in `malformed_examples` or in
+  `run_manifest.json`.
+- `redliner kube` deletes the Job when it loses track of the pod (`kubectl get
+  pods` keeps failing, or the pod dies) instead of leaving the load running in
+  the cluster.
+- `redliner-import` error messages no longer print the `user:password@` of a
+  URL typed without a scheme (`alice:hunter2@host/graphql`), or its query
+  string.
+- Documentation: the README's `--rate`/`--duration` override example used a
+  `steps` config and exited 2; `compare` gates throughput only overall;
+  a harvest replaces a non-`list` pool of the same name rather than adding to
+  it; a `ramp` warmup runs at 10% of `ramp.to`; `load.seed` does not cover
+  `sequence`, `timestamp` or harvested values; and a `scratch` image needs CA
+  certificates for HTTPS targets.
 - `-H` replaces a `target.headers` entry whose name differs only in case, and
   a later `-H` replaces an earlier one the same way. With `x-tok: old` in the
   config, `-H 'X-Tok: new'` used to keep both and send `old`.

@@ -43,15 +43,18 @@ binary (`redliner`), and `redliner-import`, which drafts a config from a schema.
   process exit code.
 - **Regression gate:** `redliner compare <baseline> <candidate> --max-regression 10%`
   shows the change between two runs and fails when the candidate is slower
-  or has lower throughput than the baseline, overall, per `steps` phase or
-  per operation.
+  than the baseline (overall, per `steps` phase or per operation) or has
+  lower overall throughput.
 - **Reports:** per-run `reports/<timestamp>/` with summaries, a latency
   histogram, `metrics.json`, per-operation / per-phase breakdowns, a JUnit file
   for CI, a raw `results.jsonl` stream, and a full run manifest.
 - **Production-log replay:** feed a JSONL or HAR request log and Redliner fires
   the matching scenarios in the log's order and at its pace, with `--speed` and
   `--copies` to compress or amplify, still gated by the checks and SLOs.
-- **Reproducible:** a fixed `load.seed` reproduces pacing and sampling exactly.
+- **Reproducible:** a fixed `load.seed` reproduces the pacing schedule, the
+  scenario mix and the `list`/`range`/`uuid` values. `sequence` and
+  `timestamp` pools, harvested values, and a run that
+  [falls behind](docs/configuration.md#load) are outside its reach.
 
 ## Install
 
@@ -66,7 +69,9 @@ curl -fsSL https://raw.githubusercontent.com/danny-oneal/redliner/main/scripts/i
 
 Set `REDLINER_VERSION=vX.Y.Z` to pin a release or `REDLINER_INSTALL_DIR` to
 install elsewhere. The Linux binaries are static (musl), so they run on any
-distro and in `scratch`/distroless images. Anywhere else (Intel macOS,
+distro and in distroless images. HTTPS targets are verified against the
+OS certificate store, so a `scratch` image needs CA certificates copied in
+(`/etc/ssl/certs`). Anywhere else (Intel macOS,
 Windows), build from source.
 
 **From source** needs a **Rust toolchain ≥ 1.89** ([rustup](https://rustup.rs)).
@@ -106,7 +111,7 @@ redliner --config configs/rest-example/redliner.yaml
 redliner --config configs/rest-example/redliner.yaml --validate
 
 # Override a few knobs without editing the file
-redliner --config configs/rest-example/redliner.yaml --rate 500 --duration 2m
+redliner --config configs/graphql-catalog/redliner.yaml --rate 500 --duration 2m
 
 # Replay a production log at 2x speed (see "Production-log replay" below)
 redliner --config configs/replay-example/redliner.yaml --replay prod.jsonl --speed 2
@@ -215,8 +220,8 @@ load:
 
 data:
   pools:
-    ids: { type: range, min: 1, max: 1000 }
-  harvest:                           # seed pools from the live service first
+    ids: { type: range, min: 1, max: 1000 }   # replaced by the harvest below
+  harvest:                           # fill pools from the live service first
     - request: { query: "query{ products{ id } }" }
       extract: { ids: "data.products[].id" }
 
