@@ -1,92 +1,104 @@
 # Running Redliner on K3s
 
-Run Redliner as a one-shot Kubernetes **Job** that fires a scenario at a
-target service and gates on SLOs via its exit code. Reports are not persisted —
-the result is the exit code plus the summary in the pod logs.
-
-## Prerequisites
-
-- Docker (to build the image).
-- A running K3s (single node is fine).
-- `kubectl` pointed at that cluster.
-
-## Build and load the image
-
-The image is loaded straight into K3s's containerd — no registry needed:
+`redliner kube` runs a load test inside the cluster. It takes the same flags as
+a local run, shows the same output, and exits with the same code:
 
 ```bash
-make docker-build     # docker build -t redliner:dev .
-make image-save       # docker save redliner:dev -o redliner-dev.tar
-make k3s-import       # sudo k3s ctr images import redliner-dev.tar
+redliner kube --url http://my-svc/health --rate 50 --duration 30s --slo-p95 250ms
 ```
 
-`job.yaml` sets `imagePullPolicy: Never`, so the pod uses exactly this imported
-image. If you see `ErrImageNeverPull`, the import step was skipped or the tag
-differs — re-run `make k3s-import`.
+You need [`redliner`](../../README.md#install) and a `kubectl` that can reach
+the cluster. It works on any Kubernetes cluster, not only K3s.
 
-## Pick a target
-
-The example scenario in [`configmap.yaml`](configmap.yaml) points at
-`http://echo.default.svc.cluster.local`. Stand up a trivial in-cluster target
-to try it against:
+On the K3s node itself, the default kubeconfig is readable only by root. Give
+your user a copy first:
 
 ```bash
-kubectl create deployment echo --image=ealen/echo-server --port=80
-kubectl expose deployment echo --port=80
+mkdir -p ~/.kube && sudo k3s kubectl config view --raw > ~/.kube/config
+chmod 600 ~/.kube/config
+export KUBECONFIG=~/.kube/config
 ```
 
-Edit `target.url` in `configmap.yaml` to hit your own service (any in-cluster
-Service DNS name, or an external URL the pod can reach).
-
-## Deploy and read the result
+## Use a config file
 
 ```bash
-make k3s-deploy       # kubectl apply -f configmap.yaml -f job.yaml
-kubectl wait --for=condition=complete job/redliner --timeout=120s \
-  || kubectl wait --for=condition=failed job/redliner --timeout=5s
-make k3s-logs         # kubectl logs -f job/redliner
+BENCH_TOKEN=... redliner kube --config my.yaml
 ```
 
-The pod prints the `==== redliner summary ====` block (requests, success rate,
-p50/p95/p99, per-operation breakdown, and SLO verdicts). The **exit code** is
-the gate:
+Query files, pool files and replay logs that the config names are sent along.
+So are the environment variables that `target.auth` names. The config is
+checked on your machine before anything is created in the cluster.
 
-| exit | meaning |
-| ---- | ------- |
-| `0`  | run passed all SLOs |
-| `1`  | an SLO was violated, or no request succeeded (often a wrong Service DNS name) |
-| `2`  | config or runtime error |
+`target.url` must be reachable from the pod: a Service name such as
+`http://my-svc` (same namespace) or `http://my-svc.other-namespace`, or an
+external URL. A `localhost` target is refused, because in the cluster that is
+the pod itself.
 
-Re-run a Job after changes with:
+## Options
+
+These are added to the flags of a local run:
+
+| flag                | meaning |
+| ------------------- | ------- |
+| `-n`, `--namespace` | namespace to run in (default: the kubectl context's) |
+| `--context`         | kubectl context to use (default: the current one) |
+| `--image`           | image to run (default: the one published with your `redliner` version) |
+| `--dry-run`         | print the manifest instead of running it |
+
+Exit codes are those of a local run: `0` passed, `1` an SLO was violated or no
+request succeeded, `2` config, runtime or cluster error, `130` interrupted.
+
+**Ctrl-C** (or `SIGTERM`, such as a cancelled CI job) deletes the Job. The pod stops firing, and its partial summary is
+still printed.
+
+## What it creates
+
+Each run creates one Job and one Secret, both named `redliner-<timestamp>`. The
+Secret holds the config, its files and the credentials. The Job is kept for an
+hour after it finishes, so `kubectl logs job/redliner-<timestamp>` still works.
+Then Kubernetes deletes it and its Secret.
+
+The pod sets no CPU limit, because a throttled load generator reports its own
+delay as target latency.
+
+## Limits
+
+- The report directory is discarded with the pod, so `--out` is refused and
+  `report.junit` is ignored. The summary in the output is the result.
+- Progress lines, which a local run writes to stderr, arrive on stdout with the
+  summary, because Kubernetes keeps one log per container.
+- The config and its files must fit in 1 MiB, the size limit of a Secret. That
+  mostly matters for replay logs.
+
+## Without installing redliner
+
+For a single endpoint, `kubectl` alone is enough. Use the newest version from
+the [releases page](https://github.com/danny-oneal/redliner/releases):
 
 ```bash
-kubectl delete job redliner --ignore-not-found
-make k3s-deploy
+kubectl run redliner --rm -i --restart=Never \
+  --image=ghcr.io/danny-oneal/redliner:X.Y.Z -- \
+  --url http://my-svc/health --rate 50 --duration 30s
 ```
 
-## Authenticated targets
+## Use your own manifests
 
-Credentials never live in the image or the ConfigMap. Use the Secret:
+`--dry-run` prints the Secret and the Job as JSON, which you can save or adapt,
+for example into a `CronJob`. The output contains the credentials, so don't
+commit it as it is.
 
 ```bash
-cp deploy/k3s/secret.example.yaml deploy/k3s/secret.yaml   # git-ignored
-# edit secret.yaml, set BENCH_TOKEN
-kubectl apply -f deploy/k3s/secret.yaml
+redliner kube --config my.yaml --dry-run | kubectl create -f -
 ```
 
-Then uncomment the `env:` block in [`job.yaml`](job.yaml) and the `auth:` block
-in the scenario in `configmap.yaml` (`type: bearer`, `token_env: BENCH_TOKEN`).
+A Secret created this way is not deleted with its Job.
 
-TLS targets work out of the box: the binary uses rustls with bundled Mozilla
-roots, so no system CA configuration is needed in the container.
+## Run an unreleased build
 
-## Extension points (not built here)
+`make k3s-dev-image` builds `redliner:dev` from your checkout and loads it into
+the K3s on this machine. It needs Docker and sudo.
 
-- **Persist reports:** mount a PVC at the report dir instead of the `emptyDir`
-  at `/tmp`, and point `--out` at it.
-- **Registry:** push `redliner:dev` to a registry and set a normal
-  `imagePullPolicy` for multi-node clusters.
-- **Scheduled runs:** wrap the Job spec in a `CronJob`.
-- **Smaller image:** the release binaries are static (musl, rustls on `ring`
-  with bundled roots), so one copied onto `scratch` would do; this Dockerfile
-  still builds a glibc binary for distroless.
+```bash
+make k3s-dev-image
+redliner kube --image redliner:dev --url http://my-svc/health
+```

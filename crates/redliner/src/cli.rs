@@ -24,6 +24,13 @@ pub struct Args {
     /// Without a subcommand, redliner runs a load test.
     #[command(subcommand)]
     pub command: Option<Command>,
+    #[command(flatten)]
+    pub run: RunArgs,
+}
+
+/// The flags of a load test, the same for a local run and `redliner kube`.
+#[derive(clap::Args, Debug, Clone)]
+pub struct RunArgs {
     /// Scenario config file (YAML) [default: redliner.yaml]. Without one,
     /// --url benchmarks that single endpoint.
     #[arg(long)]
@@ -102,6 +109,32 @@ pub enum Command {
     /// Compare two runs' reports; with --max-regression, exit 1 when the
     /// candidate is slower (p50/p95/p99) or has lower throughput.
     Compare(CompareArgs),
+    /// Run the load test as a Kubernetes Job, using kubectl: same flags, same
+    /// output and same exit codes as a local run.
+    // Boxed: the run flags would make every `Command` this large.
+    Kube(Box<KubeArgs>),
+}
+
+/// The image published with this version of redliner.
+const RELEASE_IMAGE: &str = concat!("ghcr.io/danny-oneal/redliner:", env!("CARGO_PKG_VERSION"));
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct KubeArgs {
+    #[command(flatten)]
+    pub run: RunArgs,
+    /// Namespace to run in (default: the kubectl context's).
+    #[arg(long, short = 'n')]
+    pub namespace: Option<String>,
+    /// kubectl context to use (default: the current one).
+    #[arg(long)]
+    pub context: Option<String>,
+    /// Container image to run.
+    #[arg(long, default_value = RELEASE_IMAGE)]
+    pub image: String,
+    /// Print the manifest instead of running it. It holds the config and its
+    /// credentials, so treat it as a secret.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(clap::Args, Debug, Clone)]
@@ -119,7 +152,7 @@ pub struct CompareArgs {
     pub junit: Option<PathBuf>,
 }
 
-impl Args {
+impl RunArgs {
     /// Applies only the flags the user set (`Some`), mirroring Go's `fs.Visit`.
     pub fn apply_overrides(&self, cfg: &mut Config) {
         if let Some(u) = &self.url {
@@ -272,7 +305,7 @@ mod tests {
         cfg.load.rate = 5.0;
         cfg.target.url = "http://a".into();
         let args = Args::parse_from(["redliner", "--rate", "9", "--duration", "2s"]);
-        args.apply_overrides(&mut cfg);
+        args.run.apply_overrides(&mut cfg);
         assert_eq!(cfg.load.rate, 9.0);
         assert_eq!(cfg.load.duration.as_std().as_secs(), 2);
         assert_eq!(cfg.target.url, "http://a");
@@ -281,7 +314,7 @@ mod tests {
     #[test]
     fn live_stats_flag_overrides() {
         let mut cfg = Config::default();
-        Args::parse_from(["redliner", "--live-stats", "0s"]).apply_overrides(&mut cfg);
+        Args::parse_from(["redliner", "--live-stats", "0s"]).run.apply_overrides(&mut cfg);
         assert_eq!(cfg.report.live_stats, Some(ConfigDuration(std::time::Duration::ZERO)));
     }
 
@@ -298,7 +331,7 @@ mod tests {
             "3",
             "--strict",
         ]);
-        args.apply_overrides(&mut cfg);
+        args.run.apply_overrides(&mut cfg);
         let r = cfg.replay.expect("replay set by flags");
         assert_eq!(
             r.source,
@@ -315,7 +348,7 @@ mod tests {
     #[test]
     fn no_replay_flags_leave_replay_unset() {
         let mut cfg = Config::default();
-        Args::parse_from(["redliner"]).apply_overrides(&mut cfg);
+        Args::parse_from(["redliner"]).run.apply_overrides(&mut cfg);
         assert!(cfg.replay.is_none());
     }
 
@@ -324,7 +357,7 @@ mod tests {
         // --speed/--copies/--strict alone must not switch the run into replay
         // mode (which produced a pile of confusing validation errors).
         let mut cfg = Config::default();
-        Args::parse_from(["redliner", "--speed", "2", "--strict"]).apply_overrides(&mut cfg);
+        Args::parse_from(["redliner", "--speed", "2", "--strict"]).run.apply_overrides(&mut cfg);
         assert!(cfg.replay.is_none(), "knobs alone must not create a replay block");
     }
 
@@ -332,33 +365,33 @@ mod tests {
     fn replay_knobs_without_target_is_one_error() {
         let msg = "--speed, --copies and --strict need --replay <log> or a replay block in the config";
         let e = Args::parse_from(["redliner", "--speed", "2"])
-            .check_replay_knobs(false)
+            .run.check_replay_knobs(false)
             .unwrap_err();
         assert_eq!(e, msg);
         assert_eq!(
             Args::parse_from(["redliner", "--copies", "3"])
-                .check_replay_knobs(false)
+                .run.check_replay_knobs(false)
                 .unwrap_err(),
             msg
         );
         assert_eq!(
             Args::parse_from(["redliner", "--strict"])
-                .check_replay_knobs(false)
+                .run.check_replay_knobs(false)
                 .unwrap_err(),
             msg
         );
         // With a replay target present, or no knobs, it is fine.
         assert!(Args::parse_from(["redliner", "--speed", "2"])
-            .check_replay_knobs(true)
+            .run.check_replay_knobs(true)
             .is_ok());
-        assert!(Args::parse_from(["redliner"]).check_replay_knobs(false).is_ok());
+        assert!(Args::parse_from(["redliner"]).run.check_replay_knobs(false).is_ok());
     }
 
     #[test]
     fn explicit_config_wins() {
         let args = Args::parse_from(["redliner", "--config", "x.yaml", "--url", "http://h/"]);
         assert_eq!(
-            args.config_source(true).unwrap(),
+            args.run.config_source(true).unwrap(),
             ConfigSource::File(PathBuf::from("x.yaml"))
         );
     }
@@ -367,7 +400,7 @@ mod tests {
     fn redliner_yaml_is_still_the_default() {
         let args = Args::parse_from(["redliner", "--url", "http://h/"]);
         assert_eq!(
-            args.config_source(true).unwrap(),
+            args.run.config_source(true).unwrap(),
             ConfigSource::File(PathBuf::from(DEFAULT_CONFIG))
         );
     }
@@ -375,12 +408,12 @@ mod tests {
     #[test]
     fn url_without_a_config_file_is_zero_config() {
         let args = Args::parse_from(["redliner", "--url", "http://h/"]);
-        assert_eq!(args.config_source(false).unwrap(), ConfigSource::Url);
+        assert_eq!(args.run.config_source(false).unwrap(), ConfigSource::Url);
     }
 
     #[test]
     fn no_config_and_no_url_is_one_error() {
-        let e = Args::parse_from(["redliner"]).config_source(false).unwrap_err();
+        let e = Args::parse_from(["redliner"]).run.config_source(false).unwrap_err();
         assert_eq!(
             e,
             "no config: pass --config <file>, add a redliner.yaml here, or benchmark one endpoint with --url <url>"
@@ -393,7 +426,7 @@ mod tests {
         for extra in [["--method", "POST"], ["--body", "{}"]] {
             let mut v = vec!["redliner", "--config", "x.yaml"];
             v.extend_from_slice(&extra);
-            assert_eq!(Args::parse_from(v).config_source(false).unwrap_err(), msg);
+            assert_eq!(Args::parse_from(v).run.config_source(false).unwrap_err(), msg);
         }
     }
 
@@ -404,7 +437,7 @@ mod tests {
             "--url",
             "http://127.0.0.1:8080/api/items?limit=5#frag",
         ]);
-        let (origin, sc) = args.url_request().unwrap();
+        let (origin, sc) = args.run.url_request().unwrap();
         assert_eq!(origin, "http://127.0.0.1:8080");
         assert_eq!(sc.name, "GET /api/items");
         assert_eq!(sc.weight, 1.0);
@@ -424,7 +457,7 @@ mod tests {
             "--body",
             r#"{"a":1}"#,
         ]);
-        let (origin, sc) = args.url_request().unwrap();
+        let (origin, sc) = args.run.url_request().unwrap();
         assert_eq!(origin, "https://api.example.com");
         assert_eq!(sc.name, "POST /");
         assert_eq!(sc.request.method, "POST");
@@ -449,7 +482,7 @@ mod tests {
             // A URL that fails to parse is not echoed when it may hold credentials.
             ("http://user:pw@h:99999/x", "--url: invalid port number"),
         ] {
-            let e = Args::parse_from(["redliner", "--url", url]).url_request().unwrap_err();
+            let e = Args::parse_from(["redliner", "--url", url]).run.url_request().unwrap_err();
             assert_eq!(e, want);
         }
     }
@@ -459,7 +492,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.target.headers.insert("X-Keep".into(), "k".into());
         Args::parse_from(["redliner", "-H", "X-A: 1", "--header", "X-B:two words "])
-            .apply_overrides(&mut cfg);
+            .run.apply_overrides(&mut cfg);
         assert_eq!(cfg.target.headers["X-Keep"], "k");
         assert_eq!(cfg.target.headers["X-A"], "1");
         assert_eq!(cfg.target.headers["X-B"], "two words");
@@ -468,7 +501,7 @@ mod tests {
     #[test]
     fn slo_p999_flag_overrides() {
         let mut cfg = Config::default();
-        Args::parse_from(["redliner", "--slo-p999", "750ms"]).apply_overrides(&mut cfg);
+        Args::parse_from(["redliner", "--slo-p999", "750ms"]).run.apply_overrides(&mut cfg);
         assert_eq!(cfg.slos.p999.as_std(), std::time::Duration::from_millis(750));
     }
 
@@ -488,7 +521,7 @@ mod tests {
             "--slo-throughput-min",
             "100",
         ])
-        .apply_overrides(&mut cfg);
+        .run.apply_overrides(&mut cfg);
         let s = &cfg.slos;
         assert_eq!(s.success_rate, 0.995);
         assert_eq!(s.p50.as_std(), std::time::Duration::from_millis(50));
@@ -502,7 +535,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.slos.p99 = ConfigDuration(std::time::Duration::from_millis(5));
         cfg.slos.success_rate = 0.99;
-        Args::parse_from(["redliner", "--slo-p99", "0s"]).apply_overrides(&mut cfg);
+        Args::parse_from(["redliner", "--slo-p99", "0s"]).run.apply_overrides(&mut cfg);
         assert!(cfg.slos.p99.as_std().is_zero());
         assert_eq!(cfg.slos.success_rate, 0.99, "unset flags leave the file alone");
     }
@@ -516,14 +549,14 @@ mod tests {
     #[test]
     fn insecure_flag_turns_off_certificate_checks() {
         let mut cfg = Config::default();
-        Args::parse_from(["redliner"]).apply_overrides(&mut cfg);
+        Args::parse_from(["redliner"]).run.apply_overrides(&mut cfg);
         assert!(!cfg.target.insecure_tls);
         cfg.target.insecure_tls = true;
-        Args::parse_from(["redliner"]).apply_overrides(&mut cfg);
+        Args::parse_from(["redliner"]).run.apply_overrides(&mut cfg);
         assert!(cfg.target.insecure_tls, "no flag keeps the file's setting");
         for flag in ["-k", "--insecure"] {
             let mut cfg = Config::default();
-            Args::parse_from(["redliner", flag]).apply_overrides(&mut cfg);
+            Args::parse_from(["redliner", flag]).run.apply_overrides(&mut cfg);
             assert!(cfg.target.insecure_tls, "{flag}");
         }
     }
@@ -557,5 +590,18 @@ mod tests {
         assert!(Args::try_parse_from(["redliner", "--rate", "5", "compare", "a", "b"]).is_err());
         assert!(Args::try_parse_from(["redliner", "compare", "a"]).is_err());
         assert!(Args::try_parse_from(["redliner", "compare", "a", "b", "--max-regression", "-5%"]).is_err());
+    }
+
+    #[test]
+    fn kube_takes_the_run_flags() {
+        let a = Args::parse_from([
+            "redliner", "kube", "--url", "http://svc/", "--rate", "50", "-n", "load", "--dry-run",
+        ]);
+        let Some(Command::Kube(k)) = a.command else { panic!("expected kube, got {:?}", a.command) };
+        assert_eq!(k.run.url.as_deref(), Some("http://svc/"));
+        assert_eq!(k.run.rate, Some(50.0));
+        assert_eq!(k.namespace.as_deref(), Some("load"));
+        assert!(k.dry_run);
+        assert_eq!(k.image, format!("ghcr.io/danny-oneal/redliner:{}", env!("CARGO_PKG_VERSION")));
     }
 }

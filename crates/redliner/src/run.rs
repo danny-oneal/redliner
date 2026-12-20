@@ -10,11 +10,12 @@ use tokio::sync::watch;
 use volley::{Attacker, AttackerConfig, ConstantPacer, Pacer};
 
 use crate::checks::Checker;
-use crate::cli::{Args, Command, ConfigSource, DEFAULT_CONFIG};
+use crate::cli::{Args, Command, ConfigSource, KubeArgs, RunArgs, DEFAULT_CONFIG};
 use crate::compare;
 use crate::config::{load_config_file_with, load_config_with, Config, Protocol};
 use crate::data;
 use crate::encode::{new_encoder, EncodeError, MixTargeter};
+use crate::kube;
 use crate::live::Live;
 use crate::mix::WeightedMix;
 use crate::phases::{build_phases, Phase};
@@ -78,10 +79,12 @@ pub async fn run_with_interrupt<F>(args: Args, interrupt: F) -> Exit
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    if let Some(Command::Compare(c)) = &args.command {
-        return compare::run(c);
-    }
-    match run_inner(args, interrupt).await {
+    let result = match args.command {
+        Some(Command::Compare(c)) => return compare::run(&c),
+        Some(Command::Kube(k)) => run_kube(*k, interrupt).await,
+        None => run_inner(args.run, interrupt).await,
+    };
+    match result {
         Ok(e) => e,
         Err(e) => {
             eprintln!("redliner: {e:#}");
@@ -107,10 +110,26 @@ async fn ctrl_c() {
     });
 }
 
-async fn run_inner<F>(args: Args, interrupt: F) -> anyhow::Result<Exit>
+/// Runs the load test in a Kubernetes Job. Everything a run builds before
+/// traffic is built here first, so a bad config, log or credential fails on
+/// this machine and not in the pod.
+async fn run_kube<F>(args: KubeArgs, interrupt: F) -> anyhow::Result<Exit>
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    let (cfg, _) = load_config(&args.run)?;
+    kube::check(&args, &cfg)?;
+    if args.run.validate {
+        return run_inner(args.run, interrupt).await;
+    }
+    cfg.replay.is_some().then(|| build_replay(&cfg)).transpose()?;
+    new_encoder(&cfg)?;
+    data::build_pools(&cfg.data)?;
+    Ok(kube::run(&args, cfg, interrupt).await?)
+}
+
+/// The resolved, validated config and the name it goes by in reports.
+fn load_config(args: &RunArgs) -> anyhow::Result<(Config, String)> {
     let source = args
         .config_source(Path::new(DEFAULT_CONFIG).exists())
         .map_err(anyhow::Error::msg)?;
@@ -131,6 +150,17 @@ where
             (cfg, URL_CONFIG.to_string())
         }
     };
+    // Replay knobs without a replay target are one clear error, not a cascade.
+    args.check_replay_knobs(cfg.replay.is_some())
+        .map_err(anyhow::Error::msg)?;
+    Ok((cfg, config_label))
+}
+
+async fn run_inner<F>(args: RunArgs, interrupt: F) -> anyhow::Result<Exit>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (cfg, config_label) = load_config(&args)?;
     if cfg.target.insecure_tls {
         eprintln!(
             "warning: TLS certificate verification is off (target.insecure_tls / --insecure): \
@@ -138,9 +168,6 @@ where
             cfg.target.url
         );
     }
-    // Replay knobs without a replay target are one clear error, not a cascade.
-    args.check_replay_knobs(cfg.replay.is_some())
-        .map_err(anyhow::Error::msg)?;
     // Replay reads and schedules the whole log up front, so a bad log fails
     // before any report dir or request exists.
     let mut replay = cfg

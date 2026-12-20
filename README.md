@@ -55,7 +55,7 @@ binary (`redliner`), and `redliner-import`, which drafts a config from a schema.
 
 ## Install
 
-**Prebuilt binaries** (Linux x86_64, macOS on Apple Silicon). The script picks the release
+**Prebuilt binaries** (Linux x86_64 and ARM64, macOS on Apple Silicon). The script picks the release
 asset for your platform, checks it against the release's SHA-256 checksum, and
 installs `redliner` and [`redliner-import`](#scaffold-a-config-from-a-schema)
 to `~/.local/bin`:
@@ -66,8 +66,7 @@ curl -fsSL https://raw.githubusercontent.com/danny-oneal/redliner/main/scripts/i
 
 Set `REDLINER_VERSION=vX.Y.Z` to pin a release or `REDLINER_INSTALL_DIR` to
 install elsewhere. The Linux binaries are static (musl), so they run on any
-distro and in `scratch`/distroless images. Releases ship Linux x86_64 and
-Apple Silicon macOS binaries only; anywhere else (ARM Linux, Intel macOS,
+distro and in `scratch`/distroless images. Anywhere else (Intel macOS,
 Windows), build from source.
 
 **From source** needs a **Rust toolchain ≥ 1.89** ([rustup](https://rustup.rs)).
@@ -111,6 +110,9 @@ redliner --config configs/rest-example.yaml --rate 500 --duration 2m
 
 # Replay a production log at 2x speed (see "Production-log replay" below)
 redliner --config configs/replay-example.yaml --replay prod.jsonl --speed 2
+
+# Any of the above from inside a Kubernetes cluster (see "Run in K3s" below)
+redliner kube --url http://my-svc/health --rate 50 --duration 30s
 ```
 
 **No config file.** Without `--config`, Redliner reads `redliner.yaml` from the
@@ -401,9 +403,17 @@ and rate.
 
 ## Run in K3s
 
-Package Redliner as a container image and run it as a one-shot Kubernetes Job
-to load-test an in-cluster service. See **[deploy/k3s/README.md](deploy/k3s/README.md)**
-for the build → `k3s ctr images import` → `kubectl apply` runbook.
+`redliner kube` runs the load test as a Kubernetes Job, so it can reach
+in-cluster services. It takes the flags of a local run, shows the same output
+and exits with the same code. It needs only a working `kubectl`:
+
+```bash
+redliner kube --url http://my-svc/health --rate 50 --duration 30s --slo-p95 250ms
+BENCH_TOKEN=... redliner kube --config my.yaml
+```
+
+See **[deploy/k3s/README.md](deploy/k3s/README.md)** for namespaces, limits and
+GitOps.
 
 ## Development
 

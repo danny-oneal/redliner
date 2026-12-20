@@ -89,6 +89,17 @@ pub struct AuthConfig {
     pub password_env: String,
 }
 
+impl AuthConfig {
+    /// The environment variables this auth type reads.
+    pub fn env_vars(&self) -> Vec<&str> {
+        match self.auth_type.as_str() {
+            "bearer" | "header" => vec![&self.token_env],
+            "basic" => vec![&self.username_env, &self.password_env],
+            _ => Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct LoadConfig {
