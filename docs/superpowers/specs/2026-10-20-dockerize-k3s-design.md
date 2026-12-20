@@ -1,7 +1,7 @@
 # Dockerize Red Liner for K3s — Design
 
 **Date:** 2026-10-20
-**Status:** Approved direction; spec under review
+**Status:** Superseded by [2026-12-19-redliner-kube-design.md](2026-12-19-redliner-kube-design.md)
 **Topic:** Package the `red-liner` CLI as a container image and run it as a
 one-shot Kubernetes Job on K3s to load-test a target service.
 

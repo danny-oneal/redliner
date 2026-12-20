@@ -6,7 +6,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- `redliner kube` runs a load test as a Kubernetes Job with one command. It
+  takes the flags of a local run, sends the config with the files and
+  credentials it names, streams the output and exits with the run's code.
+  Ctrl-C stops the pod and still prints the partial summary. See
+  `deploy/k3s/README.md`.
+- Releases publish a container image, `ghcr.io/danny-oneal/redliner:X.Y.Z`, for
+  amd64 and arm64.
+- Releases ship a Linux ARM64 binary, and `scripts/install.sh` installs it.
+
+### Removed
+- The manifests in `deploy/k3s/` and the `docker-build`, `image-save`,
+  `k3s-import`, `k3s-deploy` and `k3s-logs` make targets, which `redliner kube`
+  replaces. `make k3s-dev-image` loads an unreleased build into a local K3s.
+
 ### Changed
+- The container image stops on `SIGINT`, so `docker stop` ends a run like
+  Ctrl-C does, with a partial summary, instead of after a 10s timeout without one.
+- Library API: the run flags moved from `Args` to `Args::run` (`RunArgs`).
 - Configs (and `redliner-import`'s YAML specs) are parsed with
   `serde-saphyr`, a pure-Rust YAML parser, instead of `serde_yaml_ng`, whose
   `unsafe-libyaml` dependency is unmaintained (RUSTSEC-2024-0449). A parse

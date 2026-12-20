@@ -6,6 +6,7 @@ pub mod cli;
 pub mod config;
 pub mod data;
 pub mod encode;
+pub mod kube;
 pub mod live;
 pub mod mix;
 pub mod phases;

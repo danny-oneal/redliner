@@ -803,7 +803,7 @@ fn rate_and_duration_unused_by_the_profile_rejected() {
     );
     let dir = tempdir(&format!("{GQL_HEAD}load: {{profile: ramp, ramp: {{from: 1, to: 5}}}}\n{ONE_GQL}"));
     let t = load_config_file_with(&dir.join("c.yaml"), |c| {
-        crate::cli::Args::parse_from(["redliner", "--rate", "9", "--duration", "5s"]).apply_overrides(c)
+        crate::cli::Args::parse_from(["redliner", "--rate", "9", "--duration", "5s"]).run.apply_overrides(c)
     })
     .unwrap_err()
     .to_string();

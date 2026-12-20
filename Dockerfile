@@ -3,6 +3,23 @@
 # (docker run --entrypoint redliner-import <image> openapi <spec-url>).
 # cargo-chef caches dependency compilation; the runtime is a distroless,
 # nonroot image (glibc + CA certs, no shell or package manager).
+#
+# The default target builds from source. release.yml publishes the `release`
+# target instead, which packages the binaries it has already built.
+
+FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
+# Default CWD so a relative report.dir (default "reports") resolves under the
+# writable /tmp (emptyDir in the Job) instead of the read-only root.
+WORKDIR /tmp
+# `docker stop` and a deleted pod stop a run like Ctrl-C does: no new requests,
+# then the partial summary. As PID 1, redliner would ignore the default SIGTERM.
+STOPSIGNAL SIGINT
+ENTRYPOINT ["/usr/local/bin/redliner"]
+
+# Build context: <os>/<arch>/{redliner,redliner-import} per platform.
+FROM runtime AS release
+ARG TARGETPLATFORM
+COPY ${TARGETPLATFORM}/redliner ${TARGETPLATFORM}/redliner-import /usr/local/bin/
 
 FROM rust:1.99-slim-bookworm AS chef
 RUN cargo install cargo-chef --locked
@@ -20,10 +37,5 @@ RUN cargo chef cook --release --recipe-path recipe.json
 COPY . .
 RUN cargo build --release -p redliner -p redliner-import --locked
 
-FROM gcr.io/distroless/cc-debian12:nonroot
-COPY --from=builder /app/target/release/redliner /usr/local/bin/redliner
-COPY --from=builder /app/target/release/redliner-import /usr/local/bin/redliner-import
-# Default CWD so a relative report.dir (default "reports") resolves under the
-# writable /tmp (emptyDir in the Job) instead of the read-only root.
-WORKDIR /tmp
-ENTRYPOINT ["/usr/local/bin/redliner"]
+FROM runtime
+COPY --from=builder /app/target/release/redliner /app/target/release/redliner-import /usr/local/bin/

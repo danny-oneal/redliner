@@ -28,7 +28,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 serde-saphyr = "2.1.1"
 thiserror = "2.0.20"
-tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "signal", "sync"] }
+tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "signal", "sync", "process", "io-util", "time"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
 # Published as redliner-volley (crates.io `volley` is an unrelated crate);
 # imported as `volley`. Pinned exactly: the two crates release in lockstep.
