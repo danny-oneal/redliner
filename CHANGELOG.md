@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-20
+
 ### Changed
 - `target.http2: false` (the default) now means HTTP/1.1 only, for the attack
   and the harvest probe. Over HTTPS the client used to offer both protocols,
@@ -609,7 +611,8 @@ Initial release — a from-scratch Rust port of an internal Go/Vegeta harness.
   violates one or more SLOs.
 - **Reproducibility** — a fixed `load.seed` reproduces pacing and sampling.
 
-[Unreleased]: https://github.com/danny-oneal/redliner/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/danny-oneal/redliner/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/danny-oneal/redliner/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/danny-oneal/redliner/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/danny-oneal/redliner/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/danny-oneal/redliner/compare/v0.5.0...v0.5.1
