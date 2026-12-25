@@ -1,4 +1,4 @@
-//! Volley: the load-generation engine behind Redliner.
+#![doc = include_str!("../README.md")]
 
 pub mod attacker;
 pub mod error;

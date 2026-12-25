@@ -6,7 +6,6 @@ rust-version = "1.89"
 description = "SLO-driven HTTP/GraphQL load testing with pacing profiles, data pools, and CI-gating reports"
 license = "MIT"
 repository = "https://github.com/danny-oneal/redliner"
-homepage = "https://github.com/danny-oneal/redliner"
 readme = "../../README.md"
 keywords = ["load-testing", "benchmark", "graphql", "slo", "http"]
 categories = ["command-line-utilities", "development-tools::testing"]
@@ -42,3 +41,5 @@ mimalloc = { version = "0.1.52", default-features = false }
 # The HTTPS mock behind the target.insecure_tls tests; already in the tree
 # through reqwest's rustls.
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"] }
+# Makes the HTTPS mock's certificate at test time, so no key is committed.
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }

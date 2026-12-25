@@ -6,6 +6,7 @@ rust-version = "1.89"
 description = "Async paced HTTP load-generation engine (the attack core behind Redliner)"
 license = "MIT"
 repository = "https://github.com/danny-oneal/redliner"
+readme = "README.md"
 keywords = ["load-testing", "http", "benchmark", "async", "tokio"]
 categories = ["network-programming", "development-tools::testing"]
 
