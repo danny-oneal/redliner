@@ -6,6 +6,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- crates.io packaging: `redliner-volley` and `redliner-import` have their own
+  READMEs, every crate ships the MIT `LICENSE`, and the README's links work
+  outside GitHub.
+- The test TLS certificate is generated at test time; the committed
+  certificate and private key are gone.
+
 ## [0.8.0] - 2026-12-20
 
 ### Changed

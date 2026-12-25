@@ -6,8 +6,7 @@ rust-version = "1.89"
 description = "Scaffold a Redliner load-test config from a GraphQL schema or an OpenAPI/Swagger document"
 license = "MIT"
 repository = "https://github.com/danny-oneal/redliner"
-homepage = "https://github.com/danny-oneal/redliner"
-readme = "../../README.md"
+readme = "README.md"
 keywords = ["load-testing", "graphql", "openapi", "swagger", "scaffold"]
 categories = ["command-line-utilities", "development-tools::testing"]
 

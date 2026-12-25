@@ -7,7 +7,7 @@
 ```
 
 [![CI](https://github.com/danny-oneal/redliner/actions/workflows/ci.yml/badge.svg)](https://github.com/danny-oneal/redliner/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/danny-oneal/redliner/blob/main/LICENSE)
 
 **SLO-driven HTTP load testing in Rust.** Redliner fires a declarative,
 weighted mix of **GraphQL or REST** operations at a target, paces the load as
@@ -54,7 +54,7 @@ binary (`redliner`), and `redliner-import`, which drafts a config from a schema.
 - **Reproducible:** a fixed `load.seed` reproduces the pacing schedule, the
   scenario mix and the `list`/`range`/`uuid` values. `sequence` and
   `timestamp` pools, harvested values, and a run that
-  [falls behind](docs/configuration.md#load) are outside its reach.
+  [falls behind](https://github.com/danny-oneal/redliner/blob/main/docs/configuration.md#load) are outside its reach.
 
 ## Install
 
@@ -77,6 +77,9 @@ Windows), build from source.
 **From source** needs a **Rust toolchain ≥ 1.89** ([rustup](https://rustup.rs)).
 
 ```bash
+# From crates.io:
+cargo install redliner redliner-import --locked
+
 # From a local checkout (also: `make install`, which installs both):
 cargo install --path crates/redliner --locked
 cargo install --path crates/redliner-import --locked
@@ -199,8 +202,8 @@ one request to benchmark. `redliner compare` compares two finished runs (see
 ## Configuration
 
 A minimal config is a target URL and one scenario; everything else has a
-default. See **[docs/configuration.md](docs/configuration.md)** for the full
-schema, and [`configs/`](configs/) for worked GraphQL and REST examples.
+default. See **[docs/configuration.md](https://github.com/danny-oneal/redliner/blob/main/docs/configuration.md)** for the full
+schema, and [`configs/`](https://github.com/danny-oneal/redliner/tree/main/configs/) for worked GraphQL and REST examples.
 
 ```yaml
 target:
@@ -318,8 +321,8 @@ scenarios:
 serves both. Unmatched entries are skipped (or fail the run with `--strict`);
 malformed lines are skipped and counted. `redliner --validate` previews the
 match counts without firing traffic. See
-[docs/configuration.md](docs/configuration.md#replay) and
-[`configs/replay-example/redliner.yaml`](configs/replay-example/redliner.yaml).
+[docs/configuration.md](https://github.com/danny-oneal/redliner/blob/main/docs/configuration.md#replay) and
+[`configs/replay-example/redliner.yaml`](https://github.com/danny-oneal/redliner/blob/main/configs/replay-example/redliner.yaml).
 
 ## Reports
 
@@ -417,7 +420,7 @@ redliner kube --url http://my-svc/health --rate 50 --duration 30s --slo-p95 250m
 BENCH_TOKEN=... redliner kube --config my.yaml
 ```
 
-See **[deploy/k3s/README.md](deploy/k3s/README.md)** for namespaces, limits and
+See **[deploy/k3s/README.md](https://github.com/danny-oneal/redliner/blob/main/deploy/k3s/README.md)** for namespaces, limits and
 GitOps.
 
 ## Development
@@ -429,9 +432,9 @@ make build    # release binary
 make run CONFIG=configs/rest-example/redliner.yaml
 ```
 
-See **[CONTRIBUTING.md](CONTRIBUTING.md)** for the workflow and conventions,
-and **[CHANGELOG.md](CHANGELOG.md)** for release notes.
+See **[CONTRIBUTING.md](https://github.com/danny-oneal/redliner/blob/main/CONTRIBUTING.md)** for the workflow and conventions,
+and **[CHANGELOG.md](https://github.com/danny-oneal/redliner/blob/main/CHANGELOG.md)** for release notes.
 
 ## License
 
-[MIT](LICENSE) © Danny O'Neal
+[MIT](https://github.com/danny-oneal/redliner/blob/main/LICENSE) © Danny O'Neal

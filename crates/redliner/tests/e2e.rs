@@ -1242,21 +1242,18 @@ async fn e2e_compare_includes_each_steps_phase() {
 /// The JSON every request to the TLS mock gets: a harvestable product list.
 const TLS_BODY: &str = "{\"data\":{\"products\":[{\"id\":7}]}}";
 
-/// An HTTPS server with the self-signed cert in tests/fixtures/tls, answering
+/// An HTTPS server with a throwaway self-signed cert, answering
 /// every request `200` with [`TLS_BODY`]. It offers `h2` ahead of `http/1.1`
 /// but only speaks HTTP/1.1. Returns its origin, the number of HTTP requests
 /// that got through the handshake, and the protocol each connection settled on.
 async fn spawn_tls_mock() -> (String, Arc<AtomicUsize>, Arc<Mutex<Vec<String>>>) {
-    use tokio_rustls::rustls::pki_types::pem::PemObject;
-    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
     use tokio_rustls::rustls::{crypto::aws_lc_rs, ServerConfig};
 
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tls");
-    let certs = CertificateDer::pem_file_iter(dir.join("self-signed.crt"))
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
-    let key = PrivateKeyDer::from_pem_file(dir.join("self-signed.key")).unwrap();
+    let names = vec!["127.0.0.1".to_string(), "localhost".to_string()];
+    let rcgen::CertifiedKey { cert, signing_key } = rcgen::generate_simple_self_signed(names).unwrap();
+    let certs = vec![cert.der().clone()];
+    let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
     let mut config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
