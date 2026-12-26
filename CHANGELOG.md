@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-25
+
 ### Changed
 - crates.io packaging: `redliner-volley` and `redliner-import` have their own
   READMEs, every crate ships the MIT `LICENSE`, and the README's links work
@@ -618,7 +620,8 @@ Initial release — a from-scratch Rust port of an internal Go/Vegeta harness.
   violates one or more SLOs.
 - **Reproducibility** — a fixed `load.seed` reproduces pacing and sampling.
 
-[Unreleased]: https://github.com/danny-oneal/redliner/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/danny-oneal/redliner/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/danny-oneal/redliner/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/danny-oneal/redliner/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/danny-oneal/redliner/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/danny-oneal/redliner/compare/v0.5.1...v0.6.0
