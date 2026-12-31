@@ -7,7 +7,6 @@
 //! TTL running out) removes everything.
 
 use std::collections::BTreeMap;
-use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -18,11 +17,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tokio::sync::watch;
 
 use crate::cli::KubeArgs;
 use crate::config::{parse_target_url, Config};
-use crate::report::utc_rfc3339;
+use crate::interrupt::Stop;
+use crate::report::run_stamp;
 use crate::run::Exit;
 
 /// Where the bundled files are mounted in the pod.
@@ -119,6 +118,8 @@ impl Bundle {
         if let Some(r) = &mut cfg.replay {
             take("replay".into(), &mut r.source)?;
         }
+        // They run on this machine, around the Job.
+        cfg.plugins.clear();
         // Loading the config already copied these into `query`.
         for s in &mut cfg.scenarios {
             s.request.query_file.clear();
@@ -240,9 +241,7 @@ fn env_key(name: &str) -> String {
 
 /// Unique per run, so a re-run never collides with the last one.
 fn job_name(now: SystemTime) -> String {
-    let digits: String = utc_rfc3339(now).chars().filter(char::is_ascii_digit).collect();
-    let millis = now.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().subsec_millis();
-    format!("redliner-{digits}-{millis:03}")
+    format!("redliner-{}", run_stamp(now))
 }
 
 /// Refuses what can't work in a pod, whatever the cluster.
@@ -265,13 +264,10 @@ fn check_target(url: &str) -> Result<(), KubeError> {
 }
 
 /// Runs `cfg` in the cluster: streams the pod's output and returns its exit
-/// code as this process's own. When `interrupt` resolves, or on SIGTERM, the
-/// Job is deleted, which makes the pod stop firing and print its partial
-/// summary.
-pub async fn run<F>(args: &KubeArgs, cfg: Config, interrupt: F) -> Result<Exit, KubeError>
-where
-    F: Future<Output = ()> + Send + 'static,
-{
+/// code as this process's own. On an interrupt the Job is deleted, which makes
+/// the pod stop firing and print its partial summary. `arm` is called just
+/// before there is something in the cluster to delete.
+pub async fn run(args: &KubeArgs, cfg: Config, arm: impl FnOnce() -> Stop) -> Result<Exit, KubeError> {
     let bundle = Bundle::new(cfg)?;
     let name = job_name(SystemTime::now());
     let job = bundle.job(&name, &args.image);
@@ -282,14 +278,7 @@ where
     }
 
     let kubectl = Kubectl::find(args).await?;
-    let (stop_tx, mut stop) = watch::channel(false);
-    tokio::spawn(async move {
-        tokio::select! {
-            () = interrupt => {}
-            () = terminated() => {}
-        }
-        let _ = stop_tx.send(true);
-    });
+    let stop = arm();
 
     // The Job first: its uid makes it the Secret's owner from the start. The
     // pod can't start before the Secret exists.
@@ -301,7 +290,7 @@ where
     };
     let started = tokio::select! {
         r = started => r.map(|()| true),
-        () = stopped(&mut stop) => Ok(false),
+        () = stop.stopped() => Ok(false),
     };
     if !matches!(started, Ok(true)) {
         // There is no result to keep, so leave nothing behind.
@@ -324,30 +313,15 @@ where
             }
             return r;
         }
-        () = stopped(&mut stop) => {}
+        () = stop.stopped() => {}
     }
     kubectl.delete(&name).await?;
     // Shows the partial summary. The pod vanishing is how this ends.
-    let _ = follow.await;
+    tokio::select! {
+        _ = follow => {}
+        () = stop.hurried() => {}
+    }
     Ok(Exit::Interrupted)
-}
-
-/// Resolves on SIGTERM, e.g. a cancelled CI job: locally that ends the load,
-/// so it must not leave one running in the cluster.
-async fn terminated() {
-    #[cfg(unix)]
-    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-        term.recv().await;
-        return;
-    }
-    std::future::pending().await
-}
-
-async fn stopped(stop: &mut watch::Receiver<bool>) {
-    if stop.wait_for(|s| *s).await.is_err() {
-        // The interrupt can't come any more.
-        std::future::pending::<()>().await;
-    }
 }
 
 /// The `kubectl` to run, with the flags every call needs.
@@ -490,6 +464,8 @@ impl Kubectl {
     /// Passes the logs through; false when kubectl failed.
     async fn logs(&self, selector: &str, flags: &[&str]) -> Result<bool, KubeError> {
         let mut cmd = self.command(&["logs", "-l", selector, "-c", CONTAINER]);
+        // Not followed any more: it must not go on printing to the terminal.
+        cmd.kill_on_drop(true);
         Ok(cmd.args(flags).status().await.map_err(KubeError::Spawn)?.success())
     }
 }

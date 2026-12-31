@@ -18,6 +18,7 @@ crates/
   volley/               async load engine, package redliner-volley (no dependency on redliner)
   redliner/            the binary: config, encoders, pools, checks, SLOs, reports
   redliner-import/     drafts a config from GraphQL introspection or OpenAPI (no runtime dependency on redliner)
+  redliner-plugin-k3s/  plugin: builds and deploys an app to K3s for one run (no dependency on redliner)
 configs/                example scenarios, one directory each: redliner.yaml plus the files it names
 docs/                   configuration reference and implementation plans
 ```
@@ -75,7 +76,7 @@ starts with a test that reproduces the bug.
 
 ## Releasing
 
-Versions follow [SemVer](https://semver.org). All three crates share one version,
+Versions follow [SemVer](https://semver.org). All four crates share one version,
 set once under `[workspace.package]` in the root `Cargo.toml`, and redliner
 pins the engine to exactly that version. Don't tag by hand. To cut a release:
 
@@ -87,10 +88,10 @@ pins the engine to exactly that version. Don't tag by hand. To cut a release:
 2. Commit that as `chore(release): X.Y.Z` and open a PR. The PR builds every
    target, and the build fails if the changelog has no notes for `X.Y.Z`.
 3. Merge it. `.github/workflows/release.yml` sees a version with no `vX.Y.Z`
-   tag, builds and smoke-tests every target (`redliner` and `redliner-import`
-   must both report `X.Y.Z`), then publishes the GitHub release. That creates
+   tag, builds and smoke-tests every target (`redliner`, `redliner-import`
+   and `redliner-plugin-k3s` must all report `X.Y.Z`), then publishes the GitHub release. That creates
    the tag, uses the changelog section as the notes, and attaches each archive
-   (both binaries) with the
+   (`redliner` with `redliner-import`, and the plugin on its own) with the
    `.sha256` checksum that `scripts/install.sh` requires. 0.x versions are
    published as pre-releases.
 
@@ -106,9 +107,11 @@ released and builds nothing. Delete the release and its tag
 (`gh release delete vX.Y.Z --cleanup-tag`), then re-run all jobs of the
 merge's Release workflow run.
 
-The crates go to crates.io, engine first: `cargo publish -p redliner-volley`,
-then `cargo publish -p redliner`, then `cargo publish -p redliner-import`
-(which depends on neither). The engine's package name is
+Once the GitHub release is out, publish to crates.io from an up-to-date, clean
+`main`: `cargo publish --workspace --locked` uploads all four crates, the engine
+before `redliner`. Not earlier: `redliner kube` runs the container image of its
+own version, which the release workflow pushes. A published version can't be
+replaced, so try `--dry-run` first. The engine's package name is
 `redliner-volley` because `volley` belongs to an unrelated crate; redliner
 renames the dependency back to `volley`. CI runs `cargo package --workspace`,
 which builds the packaged `redliner` against the packaged engine.

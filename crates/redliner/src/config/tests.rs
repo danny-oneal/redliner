@@ -915,3 +915,37 @@ fn example_configs_each_have_their_own_directory() {
     }
     assert!(loaded >= 3, "only {loaded} example configs");
 }
+
+#[test]
+fn plugins_parse_default_and_resolve() {
+    let yaml = format!(
+        "plugins:\n  - use: k3s\n    with: {{service: api, port: 8080}}\n  - use: ./p/notify.sh\n    timeout: 30s\n{ONE_GQL}"
+    );
+    let dir = tempdir(&yaml);
+    let c = load_config_file(&dir.join("c.yaml")).unwrap();
+    assert_eq!(c.plugins[0].name, "k3s");
+    assert_eq!(c.plugins[0].with["port"], 8080);
+    assert_eq!(c.plugins[0].timeout.as_std(), Duration::from_secs(600));
+    assert_eq!(Path::new(&c.plugins[1].name), dir.join("./p/notify.sh"));
+    assert_eq!(c.plugins[1].timeout.as_std(), Duration::from_secs(30));
+    // A plugin may set it later.
+    assert_eq!(c.target.url, "");
+}
+
+#[test]
+fn a_plugin_name_is_a_name_or_a_path() {
+    for name in ["''", "'K3s'", "'a b'", "'..'"] {
+        let msg = err_text(load_str(&format!("{GQL_HEAD}{ONE_GQL}plugins: [{{use: {name}}}]\n")));
+        assert!(msg.contains("plugins[0]: use"), "{name}: {msg}");
+    }
+    let e = load_str(&format!("{GQL_HEAD}{ONE_GQL}plugins: [{{use: a, wiht: {{}}}}]\n")).unwrap_err();
+    let msg = format!("{:#}", anyhow::Error::from(e));
+    assert!(msg.contains("wiht"), "{msg}");
+}
+
+#[test]
+fn a_config_without_plugins_is_written_without_the_key() {
+    // An older image loads what `redliner kube` sends it.
+    let c = load_str(&format!("{GQL_HEAD}{ONE_GQL}")).unwrap();
+    assert!(serde_json::to_value(&c).unwrap().get("plugins").is_none());
+}

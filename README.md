@@ -51,6 +51,9 @@ binary (`redliner`), and `redliner-import`, which drafts a config from a schema.
 - **Production-log replay:** feed a JSONL or HAR request log and Redliner fires
   the matching scenarios in the log's order and at its pace, with `--speed` and
   `--copies` to compress or amplify, still gated by the checks and SLOs.
+- **[Plugins](https://github.com/danny-oneal/redliner/blob/main/docs/plugins.md):** programs in any language that redliner calls
+  around a run. [`redliner-plugin-k3s`](#build-deploy-and-test-in-one-command)
+  builds your app, runs it in K3s for the test and removes it.
 - **Reproducible:** a fixed `load.seed` reproduces the pacing schedule, the
   scenario mix and the `list`/`range`/`uuid` values. `sequence` and
   `timestamp` pools, harvested values, and a run that
@@ -80,7 +83,7 @@ Windows), build from source.
 # From crates.io:
 cargo install redliner redliner-import --locked
 
-# From a local checkout (also: `make install`, which installs both):
+# From a local checkout (also: `make install`, which installs these two):
 cargo install --path crates/redliner --locked
 cargo install --path crates/redliner-import --locked
 
@@ -161,13 +164,14 @@ config (YAML) ─▶ build pools ─▶ harvest probe ─▶ weighted mix + enco
                          collector ─▶ SLO gate ─▶ report dir + exit code
 ```
 
-The workspace has three crates:
+The workspace has four crates:
 
 | crate        | role |
 | ------------ | ---- |
 | **`volley`** | protocol-agnostic async load engine: `Target`/`AttackResult`/`Metrics`, the `Pacer` and `Targeter` traits, pacers, and the tokio `Attacker` that fires at a paced rate over reqwest. Depends on nothing in `redliner`. |
 | **`redliner`** | the binary: YAML config model + validation, CLI overrides, GraphQL/REST encoders, data pools + harvest, app-layer checks, SLO gate, and the report directory. |
 | **`redliner-import`** | a separate binary that drafts a config from GraphQL introspection or an OpenAPI/Swagger document. The YAML it writes is its only link to `redliner`. |
+| **`redliner-plugin-k3s`** | a separate, optional binary that builds an app and runs it in K3s for one test. `redliner` calls it through the plugin protocol. |
 
 ## CLI
 
@@ -198,6 +202,8 @@ one request to benchmark. `redliner compare` compares two finished runs (see
 | `--speed`     | `replay.speed` | replay time compression (needs replay)  |
 | `--copies`    | `replay.copies`| concurrent copies of the log (needs replay) |
 | `--strict`    | `replay.on_unmatched` | fail instead of skipping unmatched entries (needs replay) |
+| `--no-plugins` | `plugins`     | ignore the config's plugins; the target must already be running |
+| `--keep-env`  | —              | skip the plugins' teardown, leaving what they set up running |
 
 ## Configuration
 
@@ -422,6 +428,30 @@ BENCH_TOKEN=... redliner kube --config my.yaml
 
 See **[deploy/k3s/README.md](https://github.com/danny-oneal/redliner/blob/main/deploy/k3s/README.md)** for namespaces, limits and
 GitOps.
+
+### Build, deploy and test in one command
+
+With the K3s plugin, the same command starts from your source code. It builds
+the image, deploys it to a new namespace, runs the load and deletes the
+namespace again:
+
+```yaml
+plugins:
+  - use: k3s
+    with:
+      images: [{ name: "api:bench", build: . }]
+      manifests: [deploy/api.yaml]
+      service: api
+      port: 8080
+```
+
+```bash
+cargo install redliner-plugin-k3s --locked   # or download it from the releases page
+redliner kube --config bench.yaml
+```
+
+See **[its README](https://github.com/danny-oneal/redliner/blob/main/crates/redliner-plugin-k3s/README.md)** for the settings, and
+**[docs/plugins.md](https://github.com/danny-oneal/redliner/blob/main/docs/plugins.md)** to write a plugin of your own.
 
 ## Development
 

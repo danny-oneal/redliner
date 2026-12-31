@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
-use crate::config::{parse_target_url, Config, ConfigDuration, RequestConfig, Scenario};
+use crate::config::{parse_target_url, Config, ConfigDuration, RequestConfig, Scenario, TargetConfig};
 
 /// Read when `--config` is not given, if it exists.
 pub const DEFAULT_CONFIG: &str = "redliner.yaml";
@@ -102,6 +102,12 @@ pub struct RunArgs {
     /// Fail instead of skipping log entries no scenario matches.
     #[arg(long)]
     pub strict: bool,
+    /// Ignore the config's plugins; the target must already be running.
+    #[arg(long)]
+    pub no_plugins: bool,
+    /// Leave what the plugins set up running: skip their teardown.
+    #[arg(long, conflicts_with = "no_plugins")]
+    pub keep_env: bool,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -155,14 +161,9 @@ pub struct CompareArgs {
 impl RunArgs {
     /// Applies only the flags the user set (`Some`), mirroring Go's `fs.Visit`.
     pub fn apply_overrides(&self, cfg: &mut Config) {
-        if let Some(u) = &self.url {
-            cfg.target.url = u.clone();
-        }
-        for (k, v) in &self.header {
-            // Header names are case-insensitive, the map's keys are not:
-            // `X-Tok` has to replace a config's `x-tok`, not sit beside it.
-            cfg.target.headers.retain(|name, _| !name.eq_ignore_ascii_case(k));
-            cfg.target.headers.insert(k.clone(), v.clone());
+        self.apply_target(&mut cfg.target);
+        if self.no_plugins {
+            cfg.plugins.clear();
         }
         if self.insecure {
             cfg.target.insecure_tls = true;
@@ -227,6 +228,16 @@ impl RunArgs {
             if self.strict {
                 r.on_unmatched = "fail".into();
             }
+        }
+    }
+
+    /// `--url` and `-H`, which also beat what a plugin returns.
+    pub fn apply_target(&self, target: &mut TargetConfig) {
+        if let Some(u) = &self.url {
+            target.url = u.clone();
+        }
+        for (k, v) in &self.header {
+            target.set_header(k, v);
         }
     }
 
@@ -315,6 +326,16 @@ mod tests {
         assert_eq!(cfg.load.rate, 9.0);
         assert_eq!(cfg.load.duration.as_std().as_secs(), 2);
         assert_eq!(cfg.target.url, "http://a");
+    }
+
+    #[test]
+    fn no_plugins_drops_the_plugins() {
+        let mut cfg = Config { plugins: vec![Default::default()], ..Default::default() };
+        Args::parse_from(["redliner"]).run.apply_overrides(&mut cfg);
+        assert_eq!(cfg.plugins.len(), 1);
+        Args::parse_from(["redliner", "--no-plugins"]).run.apply_overrides(&mut cfg);
+        assert!(cfg.plugins.is_empty());
+        assert!(Args::try_parse_from(["redliner", "--no-plugins", "--keep-env"]).is_err());
     }
 
     #[test]
