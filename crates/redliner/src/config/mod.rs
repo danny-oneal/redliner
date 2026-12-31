@@ -54,6 +54,10 @@ pub struct Config {
     pub checks: ChecksConfig,
     pub slos: SloConfig,
     pub report: ReportConfig,
+    /// Left out when empty, so an older image still loads what `redliner
+    /// kube` sends it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<PluginConfig>,
 }
 
 /// The service under test and transport settings shared by every phase.
@@ -308,6 +312,57 @@ pub struct ReportConfig {
     pub live_stats: Option<ConfigDuration>,
 }
 
+impl TargetConfig {
+    /// Sets a header. Names are case-insensitive, the map's keys are not:
+    /// `X-Tok` has to replace an `x-tok`, not sit beside it.
+    pub fn set_header(&mut self, name: &str, value: &str) {
+        self.headers.retain(|k, _| !k.eq_ignore_ascii_case(name));
+        self.headers.insert(name.into(), value.into());
+    }
+
+    /// What is wrong with the URL, if there is one yet, and the headers.
+    pub(crate) fn check_address(&self) -> Vec<String> {
+        let mut errs = Vec::new();
+        if !self.url.is_empty() {
+            match parse_target_url("target.url", &self.url) {
+                // REST appends each request.path to it. Not echoed: a query
+                // string may hold a key.
+                Ok(url)
+                    if self.protocol == Protocol::Rest
+                        && (url.query().is_some() || url.fragment().is_some()) =>
+                {
+                    errs.push("target.url: a query string or fragment is not supported for \
+                               protocol rest; put query parameters in the scenario request.path"
+                        .into());
+                }
+                Ok(_) => {}
+                Err(e) => errs.push(e),
+            }
+        }
+        check_headers("target.headers", &self.headers, &mut errs);
+        errs
+    }
+}
+
+/// A program redliner calls around the run (see `plugin.rs`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PluginConfig {
+    /// `k3s` is `redliner-plugin-k3s` on PATH; with a slash, a path.
+    #[serde(rename = "use")]
+    pub name: String,
+    /// The plugin's own settings, passed on as they are.
+    pub with: BTreeMap<String, serde_json::Value>,
+    /// How long `setup` may take; default 10m.
+    pub timeout: ConfigDuration,
+}
+
+impl PluginConfig {
+    pub fn is_path(&self) -> bool {
+        self.name.contains('/')
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("read {}", path.display())]
@@ -411,6 +466,11 @@ impl Config {
                 r.source = base_dir.join(&r.source).to_string_lossy().into_owned();
             }
         }
+        for p in &mut self.plugins {
+            if p.is_path() && !Path::new(&p.name).is_absolute() {
+                p.name = base_dir.join(&p.name).to_string_lossy().into_owned();
+            }
+        }
         Ok(())
     }
 
@@ -501,6 +561,11 @@ impl Config {
                 s.request.method = "GET".into();
             }
         }
+        for p in &mut self.plugins {
+            if p.timeout.as_std().is_zero() {
+                p.timeout = ConfigDuration(Duration::from_secs(600));
+            }
+        }
     }
 
     /// Returns every validation problem (empty means valid).
@@ -508,25 +573,11 @@ impl Config {
         let mut errs: Vec<String> = Vec::new();
         let t = &self.target;
 
-        if t.url.is_empty() {
+        // A plugin may still set it; `plugin::Plugins::setup` checks that.
+        if t.url.is_empty() && self.plugins.is_empty() {
             errs.push("target.url is required".into());
-        } else {
-            match parse_target_url("target.url", &t.url) {
-                // REST appends each request.path to it. Not echoed: a query
-                // string may hold a key.
-                Ok(url)
-                    if t.protocol == Protocol::Rest
-                        && (url.query().is_some() || url.fragment().is_some()) =>
-                {
-                    errs.push("target.url: a query string or fragment is not supported for \
-                               protocol rest; put query parameters in the scenario request.path"
-                        .into());
-                }
-                Ok(_) => {}
-                Err(e) => errs.push(e),
-            }
         }
-        check_headers("target.headers", &t.headers, &mut errs);
+        errs.extend(t.check_address());
         if t.max_idle_conns < 0 {
             errs.push(format!(
                 "target.max_idle_conns must be >= 0, got {}",
@@ -838,6 +889,15 @@ impl Config {
                 "slos.throughput_min must be >= 0, got {}",
                 s.throughput_min
             ));
+        }
+        for (i, p) in self.plugins.iter().enumerate() {
+            let name_char = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
+            if !p.is_path() && (p.name.is_empty() || !p.name.chars().all(name_char)) {
+                errs.push(format!(
+                    "plugins[{i}]: use {:?} must be a plugin name (a-z, 0-9, -) or a path with a slash",
+                    p.name
+                ));
+            }
         }
         if let Some(every) = self.report.live_stats.map(|d| d.as_std()) {
             if !every.is_zero() && every < Duration::from_millis(100) {
