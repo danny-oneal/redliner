@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.0] - 2027-01-01
+
 ### Added
 - `redliner-plugin-pprof`, a separate binary: profiles a Go service with pprof
   during the load and stores the profiles with the report. It works with an app
@@ -672,7 +674,8 @@ Initial release — a from-scratch Rust port of an internal Go/Vegeta harness.
   violates one or more SLOs.
 - **Reproducibility** — a fixed `load.seed` reproduces pacing and sampling.
 
-[Unreleased]: https://github.com/danny-oneal/redliner/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/danny-oneal/redliner/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/danny-oneal/redliner/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/danny-oneal/redliner/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/danny-oneal/redliner/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/danny-oneal/redliner/compare/v0.8.0...v0.8.1
