@@ -1,5 +1,5 @@
-//! Plugins: programs redliner calls before the load (`setup`), after the
-//! reports (`report`) and at the end (`teardown`).
+//! Plugins: programs redliner calls before the load (`setup`), when it starts
+//! (`load`), after the reports (`report`) and at the end (`teardown`).
 //!
 //! One call is one process: the event is its argument, a JSON request its
 //! stdin, and `setup` may answer with JSON on stdout. What a plugin does is
@@ -11,12 +11,14 @@ use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::task::Poll;
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
+use tokio::sync::watch;
 
 use crate::cli::RunArgs;
 use crate::config::{Config, PluginConfig};
@@ -27,7 +29,8 @@ use crate::run::Exit;
 const PROTOCOL: u32 = 1;
 /// What `use: <name>` is called on PATH, before the name.
 const PREFIX: &str = "redliner-plugin-";
-/// How long `report` and `teardown` may each take; `setup` has its own.
+/// How long `report` and `teardown` may each take, and `load` once the load is
+/// over; `setup` has its own.
 const LATE_TIMEOUT: Duration = Duration::from_secs(300);
 /// What a stopped plugin gets between SIGTERM and SIGKILL.
 const GRACE: Duration = Duration::from_secs(10);
@@ -58,6 +61,8 @@ pub enum PluginError {
     Failed { plugin: String, event: &'static str, status: ExitStatus },
     #[error("plugin {plugin}: {event} timed out after {timeout:?}")]
     TimedOut { plugin: String, event: &'static str, timeout: Duration },
+    #[error("plugin {plugin}: load was stopped {LATE_TIMEOUT:?} after the load ended")]
+    Overran { plugin: String },
     #[error("plugin {plugin}: setup reply")]
     Reply {
         plugin: String,
@@ -233,6 +238,52 @@ impl Plugins {
             return Err(PluginError::NoUrl);
         }
         Ok(!stop.is_stopped())
+    }
+
+    /// Once `started` says so, tells every plugin that the measured load is
+    /// on. The calls run side by side and along with the load. `ended` says
+    /// that it is over, and whether there is an outcome to report: if so, a
+    /// call still running gets some more time. A failure only warns.
+    pub async fn load(&self, mut started: watch::Receiver<bool>, ended: watch::Receiver<Option<bool>>, stop: &Stop) {
+        // An error means that the run ended without ever getting there.
+        if started.wait_for(|s| *s).await.is_err() || stop.is_stopped() {
+            return;
+        }
+        let mut calls: Vec<_> = self
+            .list
+            .iter()
+            .map(|plugin| {
+                let mut over = ended.clone();
+                let over = async move {
+                    if matches!(over.wait_for(Option::is_some).await.as_deref(), Ok(Some(true))) {
+                        tokio::time::sleep(LATE_TIMEOUT).await;
+                    }
+                };
+                let cut = async {
+                    tokio::select! {
+                        () = stop.stopped() => {}
+                        () = over => {}
+                    }
+                };
+                let ended = ended.clone();
+                Box::pin(async move {
+                    match self.call(plugin, "load", None, Duration::MAX, cut, stop).await {
+                        Ok(Ended::Done(_)) => {}
+                        Ok(Ended::Stopped) => {
+                            if !stop.is_stopped() && *ended.borrow() == Some(true) {
+                                eprintln!("warning: {}", PluginError::Overran { plugin: plugin.label.clone() });
+                            }
+                        }
+                        Err(e) => eprintln!("warning: {}", chain(e)),
+                    }
+                })
+            })
+            .collect();
+        std::future::poll_fn(|cx| {
+            calls.retain_mut(|call| call.as_mut().poll(cx).is_pending());
+            if calls.is_empty() { Poll::Ready(()) } else { Poll::Pending }
+        })
+        .await;
     }
 
     /// Tells every plugin how the load ended. A failure only warns: the

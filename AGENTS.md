@@ -67,10 +67,9 @@ All of these must pass (`.github/workflows/ci.yml`). Run the first two for every
 | test | `cargo test --workspace --locked` | always |
 | package | `cargo package --workspace --locked` (add `--allow-dirty` while a packaged file has uncommitted changes) | manifests, READMEs, new files a crate must ship, the engine's public API |
 | MSRV | `cargo +1.89 check --workspace --all-targets --locked` | new std/library APIs, dependency bumps |
-| shell | `shellcheck -s sh scripts/*.sh deploy/k3s/*.sh` | any script |
+| shell | `shellcheck -s sh scripts/*.sh` | any script |
 | install script | `make test-install` | `scripts/install.sh` |
 | release scripts | `make test-release` | `scripts/release.sh`, `scripts/changelog-section.sh`, the manifest layout |
-| pprof example | `make test-pprof` | `deploy/k3s/pprof.sh`, the `attack:` lines it waits for |
 
 `release.yml` also builds every release target on a PR that touches the workflow, the `Dockerfile`, the release or install scripts, or any `Cargo.toml` / `Cargo.lock`.
 
@@ -85,6 +84,7 @@ crates/
   redliner/                the `redliner` binary (main.rs is a shim; everything is in the lib)
   redliner-import/         the `redliner-import` binary: drafts a config from a schema
   redliner-plugin-k3s/     the `redliner-plugin-k3s` binary: runs an app in K3s for one test
+  redliner-plugin-pprof/   the `redliner-plugin-pprof` binary: stores pprof profiles with the report
 configs/<name>/            example scenarios: redliner.yaml plus the files it names
 docs/configuration.md      config schema reference (one row per key)
 docs/plugins.md            the plugin protocol, for users and plugin authors
@@ -107,8 +107,9 @@ reports/                   run output, gitignored
 - **`redliner`** owns config, CLI, encoders, pools, checks, SLOs, reports, replay, compare and kube.
 - **`redliner-import`** talks to `redliner` only through the YAML it writes.
 - **`redliner-plugin-k3s`** depends on neither; `redliner` starts it through the plugin protocol. Docker, image and manifest knowledge belongs there and never in `redliner`.
+- **`redliner-plugin-pprof`** likewise depends on neither. Everything about pprof belongs there.
 
-The engine crate is named `redliner-volley` on crates.io (`volley` belongs to someone else) and is renamed back to `volley` in `crates/redliner/Cargo.toml`, pinned to exactly the workspace version (`=X.Y.Z`). The four crates release together.
+The engine crate is named `redliner-volley` on crates.io (`volley` belongs to someone else) and is renamed back to `volley` in `crates/redliner/Cargo.toml`, pinned to exactly the workspace version (`=X.Y.Z`). The five crates release together.
 
 ### The engine (`crates/volley`)
 
@@ -221,11 +222,12 @@ Do not introduce `rand::rng()`, `thread_rng`, OS entropy, or a time-derived valu
   - With `--out`, a `busybox` helper container keeps the pod up until the reports are copied out with `kubectl cp`. After the Job is deleted, never wait for the pod's *status* to show that `redliner` exited: the kubelet reports nothing until every container has, and the helper waits for the client. Ask the helper (`Kubectl::drained`). See `docs/superpowers/specs/2026-12-22-kube-out-pprof-design.md`.
   - Read `docs/superpowers/specs/2026-12-19-redliner-kube-design.md` and `docs/superpowers/specs/2026-10-20-dockerize-k3s-design.md` before changing the Job, the image or the stop-signal handling.
 
-### Plugins (`plugin.rs`, `interrupt.rs`, `crates/redliner-plugin-k3s`)
+### Plugins (`plugin.rs`, `interrupt.rs`, `crates/redliner-plugin-*`)
 
 - `plugin.rs` finds the programs under `plugins`, calls them (one process per event, JSON on stdin and stdout) and tears them down. `run.rs::with_plugins` wraps both the local load and the Kubernetes Job. The protocol is documented in `docs/plugins.md`; third parties rely on it, so only add optional request fields within version `1`.
 - `interrupt.rs` turns Ctrl-C and SIGTERM into a `Stop`. It is armed late without plugins (just before there is something to finish) and before the first `setup` with them. `Guard` says what a repeated Ctrl-C means.
 - A plugin runs in its own process group, so a terminal's Ctrl-C never reaches a teardown.
+- `load` is called when the measured load starts (`Live::begin`) and runs along with it. With `redliner kube` the client learns of that from the first `attack: ` line in the pod's log, so don't reword that line in `run.rs`.
 - Plugins are stripped from the config the pod gets (`Bundle::new`).
 - The K3s plugin checks everything it can before the build, creates only a namespace named after the request's `id`, and deletes only a namespace carrying its own label.
 - Read `docs/superpowers/specs/2026-12-30-plugins-k3s-design.md` before extending either.
@@ -270,7 +272,7 @@ Keep it free of redliner concepts. Its public API is semver-visible on crates.io
 ## Testing
 
 - **Test-driven.** Write the failing test, watch it fail, make it pass. When you change behavior, change or add a test in the same change.
-- **Where tests live.** Unit tests sit in `#[cfg(test)]` modules beside the code; `config/` keeps its tests in `config/tests.rs`. Integration tests: `crates/redliner/tests/e2e.rs` (drives `redliner::run(Args)` in-process), `tests/kube.rs` (the real binary against a fake `kubectl` shell script on `PATH`; Unix only), `tests/plugins.rs` (the real binary against shell-script plugins; Unix only), `crates/redliner-plugin-k3s/tests/plugin.rs` (against fake `docker`, `sudo`, `k3s` and `kubectl`), `tests/smoke.rs`, `crates/redliner-import/tests/cli.rs`, `crates/volley/tests/memory.rs` (Linux only).
+- **Where tests live.** Unit tests sit in `#[cfg(test)]` modules beside the code; `config/` keeps its tests in `config/tests.rs`. Integration tests: `crates/redliner/tests/e2e.rs` (drives `redliner::run(Args)` in-process), `tests/kube.rs` (the real binary against a fake `kubectl` shell script on `PATH`; Unix only), `tests/plugins.rs` (the real binary against shell-script plugins; Unix only), `crates/redliner-plugin-k3s/tests/plugin.rs` (against fake `docker`, `sudo`, `k3s` and `kubectl`), `crates/redliner-plugin-pprof/tests/plugin.rs` (against a fake `kubectl` and pprof server), `tests/smoke.rs`, `crates/redliner-import/tests/cli.rs`, `crates/volley/tests/memory.rs` (Linux only).
 - **No external services.** Tests use hand-rolled in-process TCP mock servers on `127.0.0.1:0` (`spawn_mock`, `spawn_mock_seeded`, `spawn_error_mock`, `spawn_slow_mock` in `e2e.rs`; `testutil::spawn_mock*` in the importer). Do not add a mocking or HTTP-server dependency; extend these.
 - **Assert concrete values.** Seeded runs are reproducible, so prefer exact values over ranges.
 - **Temp files** are made by hand under `std::env::temp_dir()` with the process id and a counter in the name; there is no `tempfile` crate. Tests run in parallel, so every temp path must be unique.
@@ -282,7 +284,7 @@ Keep it free of redliner concepts. Its public API is semver-visible on crates.io
 
 - **Errors:** one `thiserror` enum per module (`ConfigError`, `EncodeError`, `DataError`, `ReplayError`, `KubeError`, `PluginError`, `K3sError`, `CompareError`, `PhaseError`, `ImportError`, `volley::Error`). Messages are lowercase with no trailing period; wrapped errors use `#[source]` and name only their own context, so a cause prints once when the chain is walked. `anyhow` is for `run.rs`, where errors are mapped to `Exit`.
 - **No `unwrap()` / `expect()` outside tests.** Recover a poisoned lock (`lock().unwrap_or_else(|e| e.into_inner())`) rather than panic.
-- **Edition 2021, MSRV 1.89.** No edition-2024 syntax (no `if let` chains) and no std API newer than 1.89. To raise the MSRV, change `rust-version` in all four crate manifests and the CI `msrv` job together.
+- **Edition 2021, MSRV 1.89.** No edition-2024 syntax (no `if let` chains) and no std API newer than 1.89. To raise the MSRV, change `rust-version` in all five crate manifests and the CI `msrv` job together.
 - **Determinism:** `BTreeMap` for anything that reaches a report or other output.
 - Prefer enums over downcasting and borrowing over cloning. Comments say *why*, in full sentences; most functions carry a short doc comment, and many note the Go function they port.
 - **Formatting:** match the surrounding code by hand. Lines run long where that reads better. Never reformat a file you are editing.

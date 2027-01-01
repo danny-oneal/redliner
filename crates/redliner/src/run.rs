@@ -148,14 +148,14 @@ async fn run_kube(args: KubeArgs, interrupt: Interrupt) -> anyhow::Result<Exit> 
         anyhow::bail!("--dry-run does not run plugins, so there is no target URL yet; pass --url");
     }
     if args.dry_run || cfg.plugins.is_empty() {
-        return Ok(kube::run(&args, cfg, || interrupt.arm(Guard::Job)).await?.0);
+        return Ok(kube::run(&args, cfg, || interrupt.arm(Guard::Job), None).await?.0);
     }
     let args = &args;
-    with_plugins(plugins, cfg, &args.run, interrupt, |cfg, stop| async move {
+    with_plugins(plugins, cfg, &args.run, interrupt, |cfg, stop, started| async move {
         // Again, now that the target is known.
         kube::check(args, &cfg)?;
         let started_at = report::utc_rfc3339(SystemTime::now());
-        let (exit, report_dir) = kube::run(args, cfg, || stop).await?;
+        let (exit, report_dir) = kube::run(args, cfg, || stop, Some(&started)).await?;
         let finished_at = report::utc_rfc3339(SystemTime::now());
         Ok(Some(Outcome { exit, report_dir, started_at, finished_at }))
     })
@@ -253,10 +253,11 @@ async fn run_inner(args: RunArgs, interrupt: Interrupt) -> anyhow::Result<Exit> 
     new_encoder(&cfg)?;
     let pools = data::build_pools(&cfg.data)?;
     if cfg.plugins.is_empty() {
-        return Ok(run_load(cfg, label, replay, pools, || interrupt.arm(Guard::Report)).await?.exit);
+        let (started, _) = watch::channel(false);
+        return Ok(run_load(cfg, label, replay, pools, || interrupt.arm(Guard::Report), started).await?.exit);
     }
     let plugins = Plugins::find(&cfg.plugins, &dir, Runner::Local)?;
-    with_plugins(plugins, cfg, &args, interrupt, |cfg, stop| async move {
+    with_plugins(plugins, cfg, &args, interrupt, |cfg, stop, started| async move {
         let interrupted = stop.clone();
         // Until the load starts there is nothing to finish.
         let loading = AtomicBool::new(false);
@@ -272,7 +273,7 @@ async fn run_inner(args: RunArgs, interrupt: Interrupt) -> anyhow::Result<Exit> 
         };
         tokio::select! {
             biased;
-            outcome = run_load(cfg, label, replay, pools, arm) => outcome.map(Some),
+            outcome = run_load(cfg, label, replay, pools, arm, started) => outcome.map(Some),
             () = cut => Ok(None),
         }
     })
@@ -280,7 +281,8 @@ async fn run_inner(args: RunArgs, interrupt: Interrupt) -> anyhow::Result<Exit> 
 }
 
 /// Runs `load` between the plugins' calls. Whatever happens in between, what
-/// they set up is torn down. `load` returns `None` when it was cut short.
+/// they set up is torn down. `load` returns `None` when it was cut short, and
+/// sends `true` when the measured load starts.
 async fn with_plugins<L, F>(
     mut plugins: Plugins,
     mut cfg: Config,
@@ -289,7 +291,7 @@ async fn with_plugins<L, F>(
     load: L,
 ) -> anyhow::Result<Exit>
 where
-    L: FnOnce(Config, Stop) -> F,
+    L: FnOnce(Config, Stop, watch::Sender<bool>) -> F,
     F: std::future::Future<Output = anyhow::Result<Option<Outcome>>>,
 {
     let stop = interrupt.arm(Guard::Plugins);
@@ -297,7 +299,15 @@ where
         if !plugins.setup(&mut cfg, args, &stop).await? {
             return Ok(Exit::Interrupted);
         }
-        let Some(outcome) = load(cfg, stop.clone()).await? else {
+        let (started_tx, started) = watch::channel(false);
+        let (ended_tx, ended) = watch::channel(None);
+        let run = async {
+            let outcome = load(cfg, stop.clone(), started_tx).await;
+            ended_tx.send_replace(Some(matches!(outcome, Ok(Some(_)))));
+            outcome
+        };
+        let (outcome, ()) = tokio::join!(run, plugins.load(started, ended, &stop));
+        let Some(outcome) = outcome? else {
             return Ok(Exit::Interrupted);
         };
         if !stop.is_hurried() {
@@ -328,6 +338,7 @@ async fn run_load(
     mut replay: Option<Replay>,
     mut pools: data::Pools,
     arm: impl FnOnce() -> Stop,
+    started: watch::Sender<bool>,
 ) -> anyhow::Result<Outcome> {
     match &replay {
         Some(r) => {
@@ -397,7 +408,7 @@ async fn run_load(
         .then(|| report_dir.join("results.jsonl"));
     let mut collector =
         Collector::new(raw.as_deref()).map_err(|e| anyhow::anyhow!("open results.jsonl: {e}"))?;
-    let mut live = Live::new(cfg.report.live_stats.unwrap_or_default().as_std());
+    let mut live = Live::new(cfg.report.live_stats.unwrap_or_default().as_std()).announce(started);
     let mut shortfall = 0;
     let fired = match plan {
         Plan::Profile(t, phases) => {

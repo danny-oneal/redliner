@@ -54,6 +54,8 @@ binary (`redliner`), and `redliner-import`, which drafts a config from a schema.
 - **[Plugins](https://github.com/danny-oneal/redliner/blob/main/docs/plugins.md):** programs in any language that redliner calls
   around a run. [`redliner-plugin-k3s`](#build-deploy-and-test-in-one-command)
   builds your app, runs it in K3s for the test and removes it.
+  [`redliner-plugin-pprof`](https://github.com/danny-oneal/redliner/blob/main/crates/redliner-plugin-pprof/README.md)
+  stores Go pprof profiles of the service with the report.
 - **Reproducible:** a fixed `load.seed` reproduces the pacing schedule, the
   scenario mix and the `list`/`range`/`uuid` values. `sequence` and
   `timestamp` pools, harvested values, and a run that
@@ -164,7 +166,7 @@ config (YAML) ─▶ build pools ─▶ harvest probe ─▶ weighted mix + enco
                          collector ─▶ SLO gate ─▶ report dir + exit code
 ```
 
-The workspace has four crates:
+The workspace has five crates:
 
 | crate        | role |
 | ------------ | ---- |
@@ -172,6 +174,7 @@ The workspace has four crates:
 | **`redliner`** | the binary: YAML config model + validation, CLI overrides, GraphQL/REST encoders, data pools + harvest, app-layer checks, SLO gate, and the report directory. |
 | **`redliner-import`** | a separate binary that drafts a config from GraphQL introspection or an OpenAPI/Swagger document. The YAML it writes is its only link to `redliner`. |
 | **`redliner-plugin-k3s`** | a separate, optional binary that builds an app and runs it in K3s for one test. `redliner` calls it through the plugin protocol. |
+| **`redliner-plugin-pprof`** | a separate, optional binary that profiles a Go service during the load and stores the profiles with the report. Also a plugin. |
 
 ## CLI
 
@@ -427,8 +430,8 @@ BENCH_TOKEN=... redliner kube --config my.yaml
 ```
 
 Add `--out reports` to copy the reports back to your machine. See
-**[deploy/k3s/README.md](https://github.com/danny-oneal/redliner/blob/main/deploy/k3s/README.md)** for that, collecting pprof
-profiles of the service, namespaces, limits and GitOps.
+**[deploy/k3s/README.md](https://github.com/danny-oneal/redliner/blob/main/deploy/k3s/README.md)** for that, namespaces,
+limits and GitOps.
 
 ### Build, deploy and test in one command
 
@@ -451,7 +454,9 @@ cargo install redliner-plugin-k3s --locked   # or download it from the releases 
 redliner kube --config bench.yaml
 ```
 
-See **[its README](https://github.com/danny-oneal/redliner/blob/main/crates/redliner-plugin-k3s/README.md)** for the settings, and
+See **[its README](https://github.com/danny-oneal/redliner/blob/main/crates/redliner-plugin-k3s/README.md)** for the settings. Add
+**[the pprof plugin](https://github.com/danny-oneal/redliner/blob/main/crates/redliner-plugin-pprof/README.md)** to profile a Go service
+in the same run, and see
 **[docs/plugins.md](https://github.com/danny-oneal/redliner/blob/main/docs/plugins.md)** to write a plugin of your own.
 
 ## Development

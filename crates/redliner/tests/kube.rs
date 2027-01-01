@@ -16,7 +16,8 @@ use serde_json::Value;
 /// report directory if `noreport` exists; it fails if `nocopy` does. After an
 /// interrupt the pod is gone or, if `helper` exists, still called running: the
 /// kubelet reports no container's exit while another keeps the pod up.
-/// `create` fails if `nocreate` exists.
+/// `create` fails if `nocreate` exists. The log tells of the load's start if
+/// `attack` exists.
 const FAKE_KUBECTL: &str = r#"#!/bin/sh
 echo "$*" >> "$FAKE/calls"
 case "$*" in
@@ -42,6 +43,7 @@ case "$*" in
             rm "$FAKE/broken"
             exit 1
         fi
+        [ -e "$FAKE/attack" ] && echo "attack: constant for 1s (nominal 5 rps)"
         echo "pod output"
         if [ -e "$FAKE/hang" ]; then
             touch "$FAKE/following"
@@ -507,4 +509,16 @@ fn a_second_interrupt_skips_the_copy_but_not_the_teardown() {
     assert!(!fake.calls().iter().any(|c| c.contains(" cp ") || c.starts_with("cp ")), "{:?}", fake.calls());
     assert_eq!(fake.calls().last().unwrap(), "plugin teardown");
     assert!(fake.out().is_empty(), "{:?}", fake.out());
+}
+
+#[test]
+fn plugins_learn_from_the_pods_log_that_the_load_has_started() {
+    let fake = Fake::new("plugin-load", "kubectl", DONE);
+    with_plugin(&fake, "http://api.env-1:8080");
+    std::fs::write(fake.dir.join("attack"), "").unwrap();
+    let out = plugin_command(&fake, &[]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{:?}", text(&out));
+    assert_eq!(text(&out).0, "attack: constant for 1s (nominal 5 rps)\npod output\n");
+    let plugin: Vec<_> = fake.calls().into_iter().filter(|c| c.starts_with("plugin")).collect();
+    assert_eq!(plugin, ["plugin setup", "plugin load", "plugin report", "plugin teardown"]);
 }

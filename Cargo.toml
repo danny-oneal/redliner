@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["crates/volley", "crates/redliner", "crates/redliner-import", "crates/redliner-plugin-k3s"]
+members = ["crates/volley", "crates/redliner", "crates/redliner-import", "crates/redliner-plugin-k3s", "crates/redliner-plugin-pprof"]
 
-# The one version for all four crates, released together. scripts/release.sh bumps
+# The one version for all five crates, released together. scripts/release.sh bumps
 # it (and redliner's pin on the engine); CI tags `v<version>` when it lands.
 [workspace.package]
 version = "0.10.0"

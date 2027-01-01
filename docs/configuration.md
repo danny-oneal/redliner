@@ -488,7 +488,7 @@ block and `--keep-env` skips their teardown.
 
 | key       | type     | default    | notes |
 | --------- | -------- | ---------- | ----- |
-| `use`     | string   | *required* | `k3s` runs `redliner-plugin-k3s` from `PATH`; with a slash it is a path, relative to the config file's directory |
+| `use`     | string   | *required* | a name such as `k3s` or `pprof` runs `redliner-plugin-<name>` from `PATH`; with a slash it is a path, relative to the config file's directory |
 | `with`    | map      | `{}`       | the plugin's own settings, passed on as they are; recorded in `run_manifest.json`, so name environment variables instead of writing secrets |
 | `timeout` | duration | `10m`      | how long its `setup` may take |
 
