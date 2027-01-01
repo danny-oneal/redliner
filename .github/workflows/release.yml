@@ -12,7 +12,7 @@ on:
     tags: ["v*"]
   # Build (but don't publish) when the release pipeline or the dependencies
   # change, so a broken target shows up in review instead of on the next
-  # release.
+  # release. macOS is left to release PRs: see `targets` below.
   pull_request:
     paths:
       - .github/workflows/release.yml
@@ -41,8 +41,13 @@ jobs:
       tag: ${{ steps.plan.outputs.tag }}
       build: ${{ steps.plan.outputs.build }}
       release: ${{ steps.plan.outputs.release }}
+      targets: ${{ steps.plan.outputs.targets }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          # A PR is checked out as its merge into main, whose first parent is
+          # what it changes.
+          fetch-depth: 2
 
       - name: Version, tag and notes
         id: plan
@@ -79,13 +84,32 @@ jobs:
             sh scripts/changelog-section.sh "$version" > /dev/null
           fi
 
+          # Static Linux binaries: they run on any distro and in scratch and
+          # distroless images. musl-gcc builds ring and mimalloc.
+          targets='[
+            { "os": "ubuntu-latest", "target": "x86_64-unknown-linux-musl", "musl": true },
+            { "os": "ubuntu-24.04-arm", "target": "aarch64-unknown-linux-musl", "musl": true }
+          ]'
+          # The wait for a macOS runner can take longer than the whole build.
+          # So a PR builds for macOS only if it is a release, or changes how
+          # releases are built.
+          macos=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$tagged" = true ] &&
+            git diff --quiet HEAD^1 HEAD -- .github/workflows/release.yml; then
+            macos=false
+          fi
+          if [ "$macos" = true ]; then
+            targets=$(echo "$targets" | jq '. + [{ os: "macos-latest", target: "aarch64-apple-darwin" }]')
+          fi
+
           {
+            echo "targets=$(echo "$targets" | jq -c .)"
             echo "version=$version"
             echo "tag=$tag"
             echo "build=$build"
             echo "release=$release"
           } >> "$GITHUB_OUTPUT"
-          echo "version $version, tag $tag, build $build, release $release"
+          echo "version $version, tag $tag, build $build, release $release, macos $macos"
 
   build:
     name: ${{ matrix.target }}
@@ -98,12 +122,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # Static binary: runs on any distro and in scratch/distroless
-          # images. musl-gcc builds ring and mimalloc.
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, musl: true }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, musl: true }
-          - { os: macos-latest, target: aarch64-apple-darwin }
+        include: ${{ fromJSON(needs.plan.outputs.targets) }}
     steps:
       - uses: actions/checkout@v7
 

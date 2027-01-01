@@ -99,7 +99,9 @@ pins the engine to exactly that version. Don't tag by hand. To cut a release:
 Pushes to `main` that don't change the version build nothing. A hand-pushed
 tag that doesn't match the crate version fails the workflow. A PR that touches
 the workflow, the release scripts, a `Cargo.toml` or `Cargo.lock` runs the
-same builds without publishing. `make test-install` and `make test-release`
+same builds without publishing, except that only a release PR or a change to
+the workflow builds for macOS: its runners can take minutes to get.
+`make test-install` and `make test-release`
 test the scripts locally.
 
 If the publish step fails after it created the release (an asset upload
