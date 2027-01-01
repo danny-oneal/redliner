@@ -6,6 +6,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- `redliner kube --out DIR` copies the report directory out of the pod, after a
+  Ctrl-C too. It used to be an error. With it, the pod gets a small `busybox`
+  helper container, and you need permission to `exec` into pods. Without it,
+  nothing changes.
+- `deploy/k3s/pprof.sh`, an example that runs `redliner kube` and stores CPU
+  and heap pprof profiles of the service under test with the reports.
+
+### Changed
+- A replay prints an `attack: replay for …` line when its load starts, as a
+  profile run does for each phase.
+- `redliner kube` fails at once when an init container's image can't be pulled
+  (a service mesh's, for example), instead of after 5 minutes.
+
 ## [0.8.1] - 2026-12-25
 
 ### Changed

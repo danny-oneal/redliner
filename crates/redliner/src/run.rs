@@ -539,6 +539,7 @@ async fn attack_replay(
     // Give a slow-but-responding target room to answer the last hits: one
     // request timeout past the last offset, plus a drain second.
     let duration = schedule.span() + cfg.target.timeout.as_std() + Duration::from_secs(1);
+    eprintln!("attack: replay for {:?}", schedule.span());
     let pacer = Arc::new(SchedulePacer::new(schedule));
     let mut rx =
         attacker.attack_until(targeter.clone(), pacer, duration, "replay".into(), stop.clone());

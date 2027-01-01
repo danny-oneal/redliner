@@ -14,6 +14,7 @@ command. `redliner kube` makes the cluster run the same command.
 ## Non-goals
 
 - Copying reports out of the pod. The output is the result, as before.
+  (Added later: [2026-12-22-kube-out-pprof-design.md](2026-12-22-kube-out-pprof-design.md).)
 - Scheduled or distributed runs, Helm, an operator.
 
 ## Decisions

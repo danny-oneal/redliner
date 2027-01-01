@@ -197,13 +197,48 @@ pub fn make_report_dir(base: &str, start: SystemTime) -> std::io::Result<PathBuf
         }
     }
 
-    let link = Path::new(base).join("latest");
+    link_latest(Path::new(base), &name);
+    Ok(dir)
+}
+
+/// Moves the run directory inside `staged`, copied from elsewhere, to `base`
+/// and points `latest` at it. A name already taken gets `-1`, `-2`, … as in
+/// [`make_report_dir`]. `None` if `staged` holds no run. `staged` is removed,
+/// but kept on an error: it may hold the only copy.
+pub fn adopt_report_dir(base: &Path, staged: &Path) -> std::io::Result<Option<PathBuf>> {
+    let mut run = None;
+    for entry in fs::read_dir(staged).map_err(at(staged))? {
+        let entry = entry.map_err(at(staged))?;
+        if entry.file_type().map_err(at(staged))?.is_dir() {
+            run = Some(entry);
+        }
+    }
+    let mut adopted = None;
+    if let Some(run) = run {
+        let stamp = run.file_name().to_string_lossy().into_owned();
+        let mut name = stamp.clone();
+        let mut n = 0;
+        while base.join(&name).exists() {
+            n += 1;
+            name = format!("{stamp}-{n}");
+        }
+        let dir = base.join(&name);
+        fs::rename(run.path(), &dir).map_err(at(&dir))?;
+        link_latest(base, &name);
+        adopted = Some(dir);
+    }
+    fs::remove_dir_all(staged).map_err(at(staged))?;
+    Ok(adopted)
+}
+
+/// Points `base/latest` at `name`, best effort.
+fn link_latest(base: &Path, name: &str) {
+    let link = base.join("latest");
     let _ = fs::remove_file(&link);
     #[cfg(unix)]
     {
-        let _ = std::os::unix::fs::symlink(&name, &link);
+        let _ = std::os::unix::fs::symlink(name, &link);
     }
-    Ok(dir)
 }
 
 /// Writes the text/histogram/metrics/per-op/per-phase/manifest files
@@ -535,7 +570,7 @@ fn write_json<T: Serialize>(path: &Path, v: &T) -> std::io::Result<()> {
 
 /// Names `path` in an I/O error, which on its own reads only e.g.
 /// `Not a directory`.
-fn at(path: &Path) -> impl FnOnce(std::io::Error) -> std::io::Error + '_ {
+pub(crate) fn at(path: &Path) -> impl FnOnce(std::io::Error) -> std::io::Error + '_ {
     move |e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display()))
 }
 
@@ -786,6 +821,24 @@ mod tests {
         let names: Vec<&str> = dirs.iter().map(|d| d.file_name().unwrap().to_str().unwrap()).collect();
         assert_eq!(names, ["20231114T221320Z", "20231114T221320Z-1", "20231114T221320Z-2"]);
         assert_eq!(fs::read_link(base.join("latest")).unwrap(), Path::new(names[2]));
+    }
+
+    #[test]
+    fn adopting_a_copied_report_never_overwrites_one() {
+        let base = tmp("adopt");
+        for want in ["20260102T030405Z", "20260102T030405Z-1"] {
+            let staged = base.join(".staged");
+            fs::create_dir_all(staged.join("20260102T030405Z")).unwrap();
+            fs::write(staged.join("20260102T030405Z/f"), want).unwrap();
+            assert_eq!(adopt_report_dir(&base, &staged).unwrap(), Some(base.join(want)));
+            assert_eq!(fs::read_to_string(base.join("latest/f")).unwrap(), want);
+            assert!(!staged.exists());
+        }
+        let staged = base.join(".staged");
+        fs::create_dir(&staged).unwrap();
+        assert_eq!(adopt_report_dir(&base, &staged).unwrap(), None);
+        assert!(!staged.exists());
+        assert_eq!(fs::read_link(base.join("latest")).unwrap(), Path::new("20260102T030405Z-1"));
     }
 
     #[test]

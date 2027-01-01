@@ -3,14 +3,16 @@
 //! The resolved config, the files it names and the credentials it reads from
 //! the environment go into one Secret; a Job mounts it and runs the published
 //! image. The cluster is driven through `kubectl`, so it works with whatever
-//! access `kubectl` has. The Job owns the Secret, so deleting the Job (or its
+//! access `kubectl` has. With `--out`, a helper container keeps the pod up
+//! until the reports are copied out of it. The Job owns the Secret, so deleting the Job (or its
 //! TTL running out) removes everything.
 
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
@@ -22,7 +24,7 @@ use tokio::sync::watch;
 
 use crate::cli::KubeArgs;
 use crate::config::{parse_target_url, Config};
-use crate::report::utc_rfc3339;
+use crate::report::{adopt_report_dir, at, utc_rfc3339};
 use crate::run::Exit;
 
 /// Where the bundled files are mounted in the pod.
@@ -36,8 +38,30 @@ const JOB_TTL_SECONDS: u32 = 3600;
 const GRACE_SECONDS: u64 = 10;
 /// The container's name; a service mesh may add others to the pod.
 const CONTAINER: &str = "redliner";
+/// Holds the pod open after redliner exits, so its reports can be copied: the
+/// main image has no `tar`, and nothing can `exec` into an exited container.
+const HELPER: &str = "reports";
+const HELPER_IMAGE: &str = "busybox:1.37";
+/// The main image's `nonroot` user; busybox would run as root.
+const HELPER_USER: u32 = 65532;
+/// Where the pod writes its reports.
+const REPORT_DIR: &str = "/tmp/reports";
+/// Tells the helper that the reports are safe and it can exit.
+const COPIED_MARKER: &str = "/tmp/.redliner-copied";
+/// What a stopped pod gets on top of its grace period to be copied from.
+const COPY_GRACE_SECONDS: u64 = 600;
+/// Waits for the marker. Should the client be gone, it gives up once there has
+/// been no redliner process for 10 minutes, so the Job always finishes. A copy
+/// under way (`tar`) gets up to 2 hours.
+const HELPER_SCRIPT: &str = "trap '' TERM; n=0; \
+    while [ ! -e \"$0\" ] && { [ $n -lt 600 ] || { [ $n -lt 7200 ] && pidof tar >/dev/null; }; }; do \
+    if pidof redliner >/dev/null; then n=0; else n=$((n+1)); fi; sleep 1; done";
+/// Returns once redliner has exited. `pidof` doesn't match the shell itself.
+const DRAIN_SCRIPT: &str = "while pidof redliner >/dev/null; do sleep 0.2; done";
 /// How long the pod may take to start, image pull included.
 const START_TIMEOUT: Duration = Duration::from_secs(300);
+/// Tries at copying the reports; the helper may start after redliner is done.
+const COPY_ATTEMPTS: u32 = 3;
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// How long a pod's exit may trail the end of its log stream.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -54,8 +78,14 @@ const FATAL_WAITS: [&str; 5] = [
 
 #[derive(Debug, thiserror::Error)]
 pub enum KubeError {
-    #[error("--out does not apply to `redliner kube`: the report directory is discarded with the pod")]
-    OutFlag,
+    #[error("--out does not apply to --dry-run: nothing would copy the reports out of the pod")]
+    OutDryRun,
+    #[error("--out {0:?}: `kubectl cp` takes a path with a colon for a pod's name; use another, or a relative one")]
+    OutColon(String),
+    #[error("report directory")]
+    ReportDir(#[source] io::Error),
+    #[error("the reports are still in the pod: {cause}\nwithin 10 minutes of the run's end, retry with: {retry}")]
+    Copy { cause: Box<KubeError>, retry: String },
     #[error("target {0} is the pod itself when run in the cluster; use the Service's name, e.g. http://my-svc.my-namespace")]
     Loopback(String),
     #[error("read {}", path.display())]
@@ -98,10 +128,12 @@ struct Bundle {
     env: BTreeMap<String, String>,
     /// How long a stopped run may take to finish its in-flight requests.
     grace_seconds: u64,
+    /// The client copies the reports out, so the pod needs a helper.
+    keep_reports: bool,
 }
 
 impl Bundle {
-    fn new(mut cfg: Config) -> Result<Self, KubeError> {
+    fn new(mut cfg: Config, keep_reports: bool) -> Result<Self, KubeError> {
         let mut files = BTreeMap::new();
         let mut take = |name: String, path: &mut String| {
             // Validation has read it once already, which empties a pipe.
@@ -126,13 +158,15 @@ impl Bundle {
         for h in &mut cfg.data.harvest {
             h.request.query_file.clear();
         }
-        if cfg.report.junit {
-            eprintln!("warning: report.junit is ignored by `redliner kube`: the reports are discarded with the pod");
+        if cfg.report.junit && !keep_reports {
+            eprintln!("warning: report.junit is ignored by `redliner kube`: the reports are discarded with the pod (use --out to keep them)");
             cfg.report.junit = false;
         }
-        // Discarded too, so don't fill the node's disk with the raw stream.
-        cfg.report.dir = "/tmp/reports".into();
-        cfg.report.keep_raw = Some(false);
+        cfg.report.dir = REPORT_DIR.into();
+        if !keep_reports {
+            // Discarded too, so don't fill the node's disk with the raw stream.
+            cfg.report.keep_raw = Some(false);
+        }
 
         let mut env = BTreeMap::new();
         for name in cfg.target.auth.env_vars() {
@@ -147,7 +181,9 @@ impl Bundle {
         if size > MAX_SECRET_BYTES {
             return Err(KubeError::TooLarge(size));
         }
-        Ok(Self { files, env, grace_seconds: cfg.target.timeout.as_std().as_secs() + GRACE_SECONDS })
+        let copying = if keep_reports { COPY_GRACE_SECONDS } else { 0 };
+        let grace_seconds = cfg.target.timeout.as_std().as_secs() + GRACE_SECONDS + copying;
+        Ok(Self { files, env, grace_seconds, keep_reports })
     }
 
     /// `owner` is the uid of the Job called `name`, once it exists.
@@ -180,7 +216,7 @@ impl Bundle {
             .collect();
         // Listed one by one so the credentials aren't also mounted as files.
         let items: Vec<Value> = self.files.keys().map(|k| json!({ "key": k, "path": k })).collect();
-        json!({
+        let mut job = json!({
             "apiVersion": "batch/v1",
             "kind": "Job",
             "metadata": { "name": name, "labels": { "app": "redliner" } },
@@ -228,8 +264,39 @@ impl Bundle {
                     },
                 },
             },
-        })
+        });
+        if self.keep_reports {
+            let pod = &mut job["spec"]["template"]["spec"];
+            // Runs first, so an image that can't be pulled stops the run
+            // before it fires anything. The mode lets any --image's user in.
+            pod["initContainers"] = json!([helper("reports-init", &["mkdir", "-m", "777", REPORT_DIR])]);
+            if let Some(containers) = pod["containers"].as_array_mut() {
+                containers.push(helper(HELPER, &["sh", "-c", HELPER_SCRIPT, COPIED_MARKER]));
+            }
+        }
+        job
     }
+}
+
+fn helper(name: &str, command: &[&str]) -> Value {
+    json!({
+        "name": name,
+        "image": HELPER_IMAGE,
+        "command": command,
+        "securityContext": {
+            "runAsNonRoot": true,
+            "runAsUser": HELPER_USER,
+            "readOnlyRootFilesystem": true,
+            "allowPrivilegeEscalation": false,
+            "capabilities": { "drop": ["ALL"] },
+            "seccompProfile": { "type": "RuntimeDefault" },
+        },
+        "resources": {
+            "requests": { "cpu": "10m", "memory": "16Mi" },
+            "limits": { "memory": "128Mi" },
+        },
+        "volumeMounts": [{ "name": "tmp", "mountPath": "/tmp" }],
+    })
 }
 
 /// The Secret key of a credential variable; the dot keeps it apart from the
@@ -247,8 +314,13 @@ fn job_name(now: SystemTime) -> String {
 
 /// Refuses what can't work in a pod, whatever the cluster.
 pub fn check(args: &KubeArgs, cfg: &Config) -> Result<(), KubeError> {
-    if args.run.out.is_some() {
-        return Err(KubeError::OutFlag);
+    if let Some(out) = &args.run.out {
+        if args.dry_run {
+            return Err(KubeError::OutDryRun);
+        }
+        if out.contains(':') {
+            return Err(KubeError::OutColon(out.clone()));
+        }
     }
     check_target(&cfg.target.url)
 }
@@ -272,7 +344,7 @@ pub async fn run<F>(args: &KubeArgs, cfg: Config, interrupt: F) -> Result<Exit, 
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let bundle = Bundle::new(cfg)?;
+    let bundle = Bundle::new(cfg, args.run.out.is_some())?;
     let name = job_name(SystemTime::now());
     let job = bundle.job(&name, &args.image);
     if args.dry_run {
@@ -282,6 +354,8 @@ where
     }
 
     let kubectl = Kubectl::find(args).await?;
+    // Before the Job: a directory that can't be written must not cost a run.
+    let copy = args.run.out.as_deref().map(|out| ReportCopy::new(out, &name)).transpose()?;
     let (stop_tx, mut stop) = watch::channel(false);
     tokio::spawn(async move {
         tokio::select! {
@@ -312,24 +386,99 @@ where
         return Ok(Exit::Interrupted);
     }
 
-    let follow = kubectl.follow(&name);
+    let deleted = AtomicBool::new(false);
+    let drain_limit = Duration::from_secs(bundle.grace_seconds.saturating_sub(COPY_GRACE_SECONDS));
+    let follow = kubectl.follow(&name, &deleted, drain_limit);
     tokio::pin!(follow);
-    tokio::select! {
-        r = &mut follow => {
-            // Without a way to follow the pod, nothing would stop its load.
-            if r.is_err() {
-                if let Err(e) = kubectl.delete(&name).await {
-                    eprintln!("kube: job {name} may still exist: {e}");
-                }
-            }
-            return r;
-        }
-        () = stopped(&mut stop) => {}
+    let ended = tokio::select! {
+        r = &mut follow => Some(r),
+        () = stopped(&mut stop) => None,
+    };
+    if ended.is_none() {
+        kubectl.delete(&name).await?;
+        // Without a helper, the pod vanishing is how following ends.
+        deleted.store(copy.is_some(), Ordering::Relaxed);
+        // Shows the partial summary.
+        let _ = follow.await;
     }
-    kubectl.delete(&name).await?;
-    // Shows the partial summary. The pod vanishing is how this ends.
-    let _ = follow.await;
-    Ok(Exit::Interrupted)
+    if let Some(Err(_)) = ended {
+        // Without a way to follow the pod, nothing would stop its load.
+        if let Err(e) = kubectl.delete(&name).await {
+            eprintln!("kube: job {name} may still exist: {e}");
+        }
+        if copy.is_some() {
+            kubectl.drained(&name, drain_limit).await;
+        }
+    }
+    let copied = match &copy {
+        Some(c) => c.collect(&kubectl, &name).await,
+        None => Ok(()),
+    };
+    match ended {
+        None => copied.map(|()| Exit::Interrupted),
+        Some(Ok(exit)) => copied.map(|()| exit),
+        Some(Err(e)) => {
+            // Why the run died matters more than its reports.
+            if let Err(e) = copied {
+                eprintln!("kube: {e}");
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Brings the pod's report directory to `--out`.
+struct ReportCopy {
+    out: String,
+    /// Inside `out`, so a finished copy moves into place in one step.
+    staging: String,
+}
+
+impl Drop for ReportCopy {
+    /// Leaves no empty staging directory behind; one with files stays.
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.staging);
+    }
+}
+
+impl ReportCopy {
+    fn new(out: &str, job: &str) -> Result<Self, KubeError> {
+        let staging = format!("{out}/.{job}");
+        std::fs::create_dir_all(&staging)
+            .map_err(at(Path::new(&staging)))
+            .map_err(KubeError::ReportDir)?;
+        Ok(Self { out: out.into(), staging })
+    }
+
+    /// Removes what was copied so far, best effort.
+    fn discard(&self) {
+        let _ = std::fs::remove_dir_all(&self.staging);
+    }
+
+    async fn collect(&self, kubectl: &Kubectl, job: &str) -> Result<(), KubeError> {
+        let pod = match kubectl.pod_name(job).await {
+            Ok(pod) => pod,
+            Err(e) => {
+                self.discard();
+                return Err(e);
+            }
+        };
+        if let Err(e) = kubectl.copy_reports(&pod, &self.staging).await {
+            self.discard();
+            let mut retry = vec![kubectl.program];
+            retry.extend(kubectl.prefix.iter().map(String::as_str));
+            let source = format!("{pod}:{REPORT_DIR}");
+            retry.extend(["cp", "-c", HELPER, &source, &self.out]);
+            return Err(KubeError::Copy { cause: Box::new(e), retry: retry.join(" ") });
+        }
+        // Lets the pod finish. If this fails, the helper times out by itself.
+        let _ = kubectl.output(&["exec", &pod, "-c", HELPER, "--", "touch", COPIED_MARKER], None).await;
+        match adopt_report_dir(Path::new(&self.out), Path::new(&self.staging)).map_err(KubeError::ReportDir)? {
+            Some(dir) => eprintln!("kube: reports in {}", dir.display()),
+            None => eprintln!("kube: the run left no report"),
+        }
+        Ok(())
+    }
 }
 
 /// Resolves on SIGTERM, e.g. a cancelled CI job: locally that ends the load,
@@ -436,6 +585,27 @@ impl Kubectl {
         }
     }
 
+    async fn pod_name(&self, job: &str) -> Result<String, KubeError> {
+        let selector = format!("job-name={job}");
+        let name = self
+            .output(&["get", "pods", "-l", &selector, "-o", "jsonpath={.items[0].metadata.name}"], None)
+            .await?;
+        Ok(String::from_utf8_lossy(&name).trim().to_string())
+    }
+
+    async fn copy_reports(&self, pod: &str, dest: &str) -> Result<(), KubeError> {
+        let source = format!("{pod}:{REPORT_DIR}");
+        let mut attempt = 1;
+        loop {
+            match self.output(&["cp", "-c", HELPER, "--retries=3", &source, dest], None).await {
+                Ok(_) => return Ok(()),
+                Err(e) if attempt == COPY_ATTEMPTS => return Err(e),
+                Err(_) => attempt += 1,
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
     async fn wait_started(&self, job: &str) -> Result<(), KubeError> {
         let deadline = Instant::now() + START_TIMEOUT;
         let mut shown = String::new();
@@ -457,14 +627,35 @@ impl Kubectl {
         }
     }
 
+    /// Waits, for at most `limit`, until redliner has exited, by asking the
+    /// helper: the pod's status can't tell. While a pod is being deleted, the
+    /// kubelet reports no container's exit until all of them have exited, and
+    /// the helper waits for its reports to be copied first.
+    async fn drained(&self, job: &str, limit: Duration) {
+        let Ok(pod) = self.pod_name(job).await else { return };
+        let mut cmd = self.command(&["exec", &pod, "-c", HELPER, "--", "sh", "-c", DRAIN_SCRIPT]);
+        cmd.stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+        // If it fails, the copy that follows says why.
+        let _ = tokio::time::timeout(limit, cmd.status()).await;
+    }
+
     /// Streams the pod's output until it exits, and returns its exit code.
-    async fn follow(&self, job: &str) -> Result<Exit, KubeError> {
+    /// Once `deleted` is set (only for a pod with a helper), the exit code
+    /// can't be read any more, and it returns when redliner is gone.
+    async fn follow(&self, job: &str, deleted: &AtomicBool, drain_limit: Duration) -> Result<Exit, KubeError> {
         // By label, which still finds the pod while its Job is being deleted.
         let selector = format!("job-name={job}");
         let mut complete = self.logs(&selector, &["-f", "--tail=-1"]).await?;
         loop {
             let settled = Instant::now() + SETTLE_TIMEOUT;
             loop {
+                if deleted.load(Ordering::Relaxed) {
+                    self.drained(job, drain_limit).await;
+                    if !complete {
+                        self.logs(&selector, &["--tail=40"]).await?;
+                    }
+                    return Ok(Exit::Interrupted);
+                }
                 match self.pod(job).await? {
                     PodState::Exited { code, reason } => {
                         if !complete {
@@ -515,6 +706,15 @@ enum PodState {
 impl From<PodList> for PodState {
     fn from(list: PodList) -> Self {
         let Some(Pod { status }) = list.items.into_iter().next() else { return Self::Missing };
+        // While an init container waits, redliner only says PodInitializing.
+        let blocked = status
+            .init_container_statuses
+            .iter()
+            .filter_map(|c| c.state.waiting.as_ref())
+            .find(|w| FATAL_WAITS.contains(&w.reason.as_str()));
+        if let Some(w) = blocked {
+            return Self::Failed(describe(&w.reason, &w.message));
+        }
         let state = status
             .container_statuses
             .into_iter()
@@ -563,6 +763,7 @@ struct PodStatus {
     reason: String,
     message: String,
     conditions: Vec<Condition>,
+    init_container_statuses: Vec<ContainerStatus>,
     container_statuses: Vec<ContainerStatus>,
 }
 
@@ -650,7 +851,7 @@ mod tests {
              replay: { source: log.har }\n\
              scenarios:\n  - name: Q\n    match: { operation: Q }\n    request: { query_file: queries/q.graphql, variables: { id: '{{ids}}' } }\n",
         );
-        let b = Bundle::new(cfg).unwrap();
+        let b = Bundle::new(cfg, false).unwrap();
         std::fs::remove_dir_all(&local).unwrap();
 
         let cfg = reload(&b, &pod);
@@ -669,7 +870,7 @@ mod tests {
         for name in ["graphql-catalog", "replay-example", "rest-example"] {
             let mut want = load_config_file(&configs.join(name).join("redliner.yaml")).unwrap();
             let pod = tempdir(name);
-            let mut got = reload(&Bundle::new(want.clone()).unwrap(), &pod);
+            let mut got = reload(&Bundle::new(want.clone(), false).unwrap(), &pod);
             for c in [&mut want, &mut got] {
                 c.report = Default::default();
                 c.data.pools.values_mut().for_each(|p| p.path.clear());
@@ -690,7 +891,7 @@ mod tests {
             "target: { url: 'http://svc', protocol: rest, auth: { type: bearer, token_env: RL_KUBE_TEST_TOKEN }, headers: { X-Api-Key: k123 } }\n\
              scenarios: [{ name: a, request: { method: GET, path: / } }]\n",
         );
-        let b = Bundle::new(cfg).unwrap();
+        let b = Bundle::new(cfg, false).unwrap();
         let secret = b.secret("j", Some("u1"));
         assert_eq!(secret["data"]["env.RL_KUBE_TEST_TOKEN"], "czNjcmV0");
         assert_eq!(
@@ -712,6 +913,46 @@ mod tests {
         assert!(!text.contains("s3cret") && !text.contains("k123"), "{text}");
     }
 
+    const REPORT_YAML: &str = "target: { url: 'http://svc', protocol: rest }\n\
+         report: { junit: true, keep_raw: true }\n\
+         scenarios: [{ name: a, request: { method: GET, path: / } }]\n";
+
+    #[test]
+    fn without_out_the_job_has_no_helper() {
+        let dir = tempdir("no-helper");
+        let b = Bundle::new(load(&dir, REPORT_YAML), false).unwrap();
+        let pod = &b.job("j", "img:1")["spec"]["template"]["spec"];
+        assert_eq!(pod["containers"].as_array().unwrap().len(), 1);
+        assert_eq!(pod.get("initContainers"), None);
+        let cfg = reload(&b, &dir);
+        assert_eq!((cfg.report.junit, cfg.report.keep_raw), (false, Some(false)));
+    }
+
+    #[test]
+    fn keeping_reports_adds_a_helper() {
+        let dir = tempdir("helper");
+        let grace = |b: &Bundle| b.job("j", "img:1")["spec"]["template"]["spec"]["terminationGracePeriodSeconds"].as_u64().unwrap();
+        let plain = Bundle::new(load(&dir, REPORT_YAML), false).unwrap();
+        let b = Bundle::new(load(&dir, REPORT_YAML), true).unwrap();
+        assert_eq!(grace(&b), grace(&plain) + 600);
+
+        let job = b.job("j", "img:1");
+        let pod = &job["spec"]["template"]["spec"];
+        let names: Vec<_> = pod["containers"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["redliner", "reports"]);
+        // Pulls the helper's image before any load can start.
+        assert_eq!(pod["initContainers"][0]["image"], pod["containers"][1]["image"]);
+        for c in [&pod["initContainers"][0], &pod["containers"][1]] {
+            // busybox runs as root by default, which runAsNonRoot refuses.
+            assert_eq!(c["securityContext"]["runAsUser"], 65532);
+            assert_eq!(c["securityContext"]["runAsNonRoot"], true);
+            assert_eq!(c["volumeMounts"], json!([{ "name": "tmp", "mountPath": "/tmp" }]));
+        }
+        let cfg = reload(&b, &dir);
+        assert_eq!((cfg.report.junit, cfg.report.keep_raw), (true, Some(true)));
+        assert_eq!(cfg.report.dir, "/tmp/reports");
+    }
+
     #[test]
     fn an_oversized_bundle_is_refused() {
         let dir = tempdir("big");
@@ -722,7 +963,7 @@ mod tests {
              data: { pools: { ids: { type: file, path: ids.txt } } }\n\
              scenarios: [{ name: a, request: { method: GET, path: '/{{ids}}' } }]\n",
         );
-        assert!(matches!(Bundle::new(cfg), Err(KubeError::TooLarge(n)) if n > MAX_SECRET_BYTES));
+        assert!(matches!(Bundle::new(cfg, false), Err(KubeError::TooLarge(n)) if n > MAX_SECRET_BYTES));
     }
 
     #[test]
@@ -753,6 +994,14 @@ mod tests {
         // Kubernetes would retry for ever, ever more slowly.
         assert_eq!(waiting("ErrImagePull"), PodState::Waiting("ErrImagePull".into()));
         assert_eq!(waiting("ImagePullBackOff"), PodState::Failed("ImagePullBackOff".into()));
+
+        // An init container's image: redliner itself only says PodInitializing.
+        assert_eq!(
+            state(json!({ "phase": "Pending",
+                "initContainerStatuses": [{ "name": "init", "state": { "waiting": { "reason": "ImagePullBackOff", "message": "no busybox" } } }],
+                "containerStatuses": [{ "name": "redliner", "state": { "waiting": { "reason": "PodInitializing" } } }] })),
+            PodState::Failed("ImagePullBackOff: no busybox".into())
+        );
 
         assert_eq!(
             state(json!({ "phase": "Pending", "conditions": [

@@ -3,6 +3,8 @@ words = [
     "Vegeta's",
     "introspection",
     "kube",
+    "pprof",
+    "busybox",
     "kubectl",
     "lookups",
     "openapi",
