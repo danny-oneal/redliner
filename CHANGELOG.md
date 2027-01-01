@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.0] - 2027-01-01
+
 ### Added
 - `redliner kube --out DIR` copies the report directory out of the pod, after a
   Ctrl-C too. It used to be an error. With it, the pod gets a small `busybox`
@@ -655,7 +657,8 @@ Initial release — a from-scratch Rust port of an internal Go/Vegeta harness.
   violates one or more SLOs.
 - **Reproducibility** — a fixed `load.seed` reproduces pacing and sampling.
 
-[Unreleased]: https://github.com/danny-oneal/redliner/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/danny-oneal/redliner/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/danny-oneal/redliner/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/danny-oneal/redliner/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/danny-oneal/redliner/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/danny-oneal/redliner/compare/v0.7.0...v0.8.0
