@@ -71,7 +71,7 @@ All of these must pass (`.github/workflows/ci.yml`). Run the first two for every
 | install script | `make test-install` | `scripts/install.sh` |
 | release scripts | `make test-release` | `scripts/release.sh`, `scripts/changelog-section.sh`, the manifest layout |
 
-`release.yml` also builds every release target on a PR that touches the workflow, the `Dockerfile`, the release or install scripts, or any `Cargo.toml` / `Cargo.lock`.
+`release.yml` also builds every release target on a PR that touches the workflow, the `Dockerfile`, the release or install scripts, or any `Cargo.toml` / `Cargo.lock`. It leaves macOS out, whose runners are often minutes away, unless the PR is a release (a version without a tag) or changes `release.yml`.
 
 `--locked` means a dependency change must come with its `Cargo.lock` update.
 
