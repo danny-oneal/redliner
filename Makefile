@@ -2,7 +2,7 @@
 # CONFIG overrides the scenario file used by `run` / `validate`.
 CONFIG ?= configs/graphql-catalog/redliner.yaml
 
-.PHONY: build test lint install test-install test-release test-pprof release release-major release-minor release-patch \
+.PHONY: build test lint install test-install test-release release release-major release-minor release-patch \
         run validate clean \
         k3s-dev-image
 
@@ -30,10 +30,6 @@ test-install:
 ## test scripts/release.sh and scripts/changelog-section.sh
 test-release:
 	sh scripts/test-release.sh
-
-## test deploy/k3s/pprof.sh against a fake redliner, kubectl and curl
-test-pprof:
-	sh scripts/test-pprof.sh
 
 ## prepare a release: bump the version and date the changelog (make release VERSION=0.2.0)
 release:

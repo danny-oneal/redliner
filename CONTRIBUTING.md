@@ -19,6 +19,7 @@ crates/
   redliner/            the binary: config, encoders, pools, checks, SLOs, reports
   redliner-import/     drafts a config from GraphQL introspection or OpenAPI (no runtime dependency on redliner)
   redliner-plugin-k3s/  plugin: builds and deploys an app to K3s for one run (no dependency on redliner)
+  redliner-plugin-pprof/  plugin: stores pprof profiles with the report (no dependency on redliner)
 configs/                example scenarios, one directory each: redliner.yaml plus the files it names
 docs/                   configuration reference and implementation plans
 ```
@@ -39,8 +40,8 @@ make validate CONFIG=configs/rest-example/redliner.yaml
 
 CI runs `make lint`, `make test`, `cargo +1.89 check` (MSRV), `cargo package
 --workspace` (every crate publishable), `make test-install` (shellcheck +
-`scripts/install.sh` against a fake release), `make test-release` (the
-release scripts) and `make test-pprof` (`deploy/k3s/pprof.sh`); all must pass. Keep clippy clean — warnings are errors.
+`scripts/install.sh` against a fake release) and `make test-release` (the
+release scripts); all must pass. Keep clippy clean — warnings are errors.
 
 ## Testing
 
@@ -76,7 +77,7 @@ starts with a test that reproduces the bug.
 
 ## Releasing
 
-Versions follow [SemVer](https://semver.org). All four crates share one version,
+Versions follow [SemVer](https://semver.org). All five crates share one version,
 set once under `[workspace.package]` in the root `Cargo.toml`, and redliner
 pins the engine to exactly that version. Don't tag by hand. To cut a release:
 
@@ -89,9 +90,9 @@ pins the engine to exactly that version. Don't tag by hand. To cut a release:
    target, and the build fails if the changelog has no notes for `X.Y.Z`.
 3. Merge it. `.github/workflows/release.yml` sees a version with no `vX.Y.Z`
    tag, builds and smoke-tests every target (`redliner`, `redliner-import`
-   and `redliner-plugin-k3s` must all report `X.Y.Z`), then publishes the GitHub release. That creates
+   and both plugins must all report `X.Y.Z`), then publishes the GitHub release. That creates
    the tag, uses the changelog section as the notes, and attaches each archive
-   (`redliner` with `redliner-import`, and the plugin on its own) with the
+   (`redliner` with `redliner-import`, and each plugin on its own) with the
    `.sha256` checksum that `scripts/install.sh` requires. 0.x versions are
    published as pre-releases.
 
@@ -99,7 +100,7 @@ Pushes to `main` that don't change the version build nothing. A hand-pushed
 tag that doesn't match the crate version fails the workflow. A PR that touches
 the workflow, the release scripts, a `Cargo.toml` or `Cargo.lock` runs the
 same builds without publishing. `make test-install` and `make test-release`
-test the scripts locally, and `make test-pprof` tests `deploy/k3s/pprof.sh`.
+test the scripts locally.
 
 If the publish step fails after it created the release (an asset upload
 failed, say), the tag `vX.Y.Z` now exists, so a re-run sees the version as
@@ -108,7 +109,7 @@ released and builds nothing. Delete the release and its tag
 merge's Release workflow run.
 
 Once the GitHub release is out, publish to crates.io from an up-to-date, clean
-`main`: `cargo publish --workspace --locked` uploads all four crates, the engine
+`main`: `cargo publish --workspace --locked` uploads all five crates, the engine
 before `redliner`. Not earlier: `redliner kube` runs the container image of its
 own version, which the release workflow pushes. A published version can't be
 replaced, so try `--dry-run` first. The engine's package name is

@@ -107,6 +107,11 @@ impl Env {
         calls.lines().map(String::from).collect()
     }
 
+    /// Without the `load` calls of several plugins, whose order varies.
+    fn calls_but_load(&self) -> Vec<String> {
+        self.calls().into_iter().filter(|c| !c.ends_with(" load")).collect()
+    }
+
     /// What `name` was sent on stdin for `event`.
     fn sent(&self, name: &str, event: &str) -> Value {
         let path = self.dir.join(format!("{name}-{event}.json"));
@@ -161,7 +166,7 @@ fn plugins_wrap_the_run_in_order() {
     let (code, stderr) = env.run(&[]);
     assert_eq!(code, Some(0), "{stderr}");
     assert_eq!(
-        env.calls(),
+        env.calls_but_load(),
         ["one setup", "two setup", "one report", "two report", "two teardown", "one teardown"]
     );
     assert!(env.hits() > 5, "{}", env.hits());
@@ -386,14 +391,14 @@ fn no_plugins_and_keep_env_skip_their_calls() {
     env.config(ONE);
     let (code, stderr) = env.run(&["--keep-env"]);
     assert_eq!(code, Some(0), "{stderr}");
-    assert_eq!(env.calls(), ["one setup", "one report"]);
+    assert_eq!(env.calls(), ["one setup", "one load", "one report"]);
 
     let (code, stderr) = env.run(&["--no-plugins", "--url", &env.url]);
     assert_eq!(code, Some(0), "{stderr}");
     let (code, stderr) = env.run(&["--no-plugins"]);
     assert_eq!(code, Some(2));
     assert!(stderr.contains("target.url is required"), "{stderr}");
-    assert_eq!(env.calls().len(), 2);
+    assert_eq!(env.calls().len(), 3);
 }
 
 #[test]
@@ -480,7 +485,7 @@ fn an_interrupt_during_the_load_reports_and_tears_down() {
         signal(&child, sig);
         let (code, stderr) = finish(child.wait_with_output().unwrap());
         assert_eq!(code, Some(130), "{sig}: {stderr}");
-        assert_eq!(env.calls(), ["one setup", "one report", "one teardown"], "{sig}");
+        assert_eq!(env.calls(), ["one setup", "one load", "one report", "one teardown"], "{sig}");
         let report = env.sent("one", "report");
         assert_eq!((&report["exit_code"], &report["passed"]), (&130.into(), &false.into()));
         assert_eq!(env.manifest()["aborted"], true);
@@ -497,11 +502,11 @@ fn a_second_interrupt_skips_in_flight_requests_and_reports_but_not_teardown() {
     env.wait("traffic", || env.hits() > 3);
     signal(&child, "-INT");
     std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(env.calls(), ["one setup"], "in-flight requests are waited for first");
+    assert_eq!(env.calls(), ["one setup", "one load"], "in-flight requests are waited for first");
     signal(&child, "-INT");
     let (code, stderr) = finish(child.wait_with_output().unwrap());
     assert_eq!(code, Some(130), "{stderr}");
-    assert_eq!(env.calls(), ["one setup", "one teardown"]);
+    assert_eq!(env.calls(), ["one setup", "one load", "one teardown"]);
     assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
 }
 
@@ -517,7 +522,7 @@ fn an_interrupt_during_report_skips_the_rest_and_tears_down() {
     let (code, stderr) = finish(child.wait_with_output().unwrap());
     assert_eq!(code, Some(130), "{stderr}");
     assert_eq!(
-        env.calls(),
+        env.calls_but_load(),
         ["one setup", "two setup", "one report", "two teardown", "one teardown"]
     );
 }
@@ -554,4 +559,55 @@ fn a_third_interrupt_quits_at_once_and_says_what_is_left() {
     assert_eq!(code, Some(130), "{stderr}");
     assert!(stderr.contains("may still be running"), "{stderr}");
     assert!(start.elapsed() < Duration::from_secs(15), "{:?}", start.elapsed());
+}
+
+#[test]
+fn load_runs_alongside_the_load_and_ends_before_the_report() {
+    let env = Env::new("load");
+    // Outlasts the 300ms run.
+    let body = format!(
+        "[ \"$1\" = load ] && {{ sleep 0.8; echo 'env load done' >> '{}/calls'; }}\n{}",
+        env.dir.display(),
+        env.returns_url()
+    );
+    env.plugin("env", &body);
+    env.plugin("second", "exit 0");
+    env.config("plugins: [{use: env}, {use: second}]\n");
+    let (code, stderr) = env.run(&[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let calls = env.calls();
+    let at = |what: &str| calls.iter().position(|c| c == what).unwrap_or_else(|| panic!("no {what}: {calls:?}"));
+    // Both at once: the second doesn't wait for the first.
+    assert!(at("second setup") < at("env load") && at("second load") < at("env load done"), "{calls:?}");
+    assert!(at("env load done") < at("env report"), "{calls:?}");
+    assert_eq!(env.sent("env", "load")["target"]["url"], env.url);
+}
+
+#[test]
+fn a_failed_load_call_only_warns() {
+    let env = Env::new("load-fails");
+    env.plugin("env", &format!("[ \"$1\" = load ] && exit 3\n{}", env.returns_url()));
+    env.config("plugins: [{use: env}]\n");
+    let (code, stderr) = env.run(&[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.contains("warning: plugin env: load failed: exit status: 3"), "{stderr}");
+    assert_eq!(env.calls(), ["env setup", "env load", "env report", "env teardown"]);
+}
+
+#[test]
+fn an_interrupt_ends_the_load_calls() {
+    let env = Env::new("load-int");
+    env.plugin("env", &format!("[ \"$1\" = load ] && sleep 30\n{}", env.returns_url()));
+    env.config("plugins: [{use: env}]\n");
+    let child = env.command(&["--duration", "60s"]).spawn().unwrap();
+    let start = Instant::now();
+    while !env.calls().contains(&"env load".to_string()) {
+        assert!(start.elapsed() < Duration::from_secs(20), "{:?}", env.calls());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(Command::new("kill").args(["-INT", "--", &format!("-{}", child.id())]).status().unwrap().success());
+    let (code, stderr) = finish(child.wait_with_output().unwrap());
+    assert_eq!(code, Some(130), "{stderr}");
+    assert!(start.elapsed() < Duration::from_secs(15), "{:?}", start.elapsed());
+    assert_eq!(env.calls(), ["env setup", "env load", "env report", "env teardown"]);
 }

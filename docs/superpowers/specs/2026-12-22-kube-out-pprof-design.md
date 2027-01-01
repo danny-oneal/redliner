@@ -3,7 +3,8 @@
 **Date:** 2026-12-22
 **Status:** Implemented. Reverses one non-goal of
 [2026-12-19-redliner-kube-design.md](2026-12-19-redliner-kube-design.md)
-("Copying reports out of the pod").
+("Copying reports out of the pod"). The script for pprof was
+later replaced by `redliner-plugin-pprof` and the plugins' `load` event.
 
 ## Intent
 

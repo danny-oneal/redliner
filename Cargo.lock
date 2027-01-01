@@ -1314,6 +1314,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "redliner-plugin-pprof"
+version = "0.10.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "redliner-volley"
 version = "0.10.0"
 dependencies = [

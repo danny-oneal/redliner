@@ -14,8 +14,12 @@ plugins:
   - use: ./plugins/notify.sh  # has a slash: a path from the config file
 ```
 
-`redliner-plugin-k3s` builds an app and runs it in K3s for one test. See
-[its README](../crates/redliner-plugin-k3s/README.md).
+Two plugins come with Redliner:
+
+- [`k3s`](../crates/redliner-plugin-k3s/README.md) builds an app and runs it in
+  K3s for one test.
+- [`pprof`](../crates/redliner-plugin-pprof/README.md) stores Go pprof profiles
+  of the service under load with the report.
 
 **A plugin runs with your permissions.** Read a config from someone else, and
 the plugins it names, as you would read their Makefile. `--validate` checks
@@ -25,8 +29,10 @@ that the plugins exist and runs none of them.
 
 1. Redliner checks the config, replay log, credentials, pools and plugins.
 2. It calls `setup` on each plugin, in order.
-3. It harvests, fires the load and writes the reports.
-4. It calls `report` on each plugin, in order.
+3. It harvests and fires the load. When the measured load starts, after the
+   warmup, it calls `load` on all plugins at once, and goes on with the load.
+4. It writes the reports and waits for the `load` calls to end. Then it calls
+   `report` on each plugin, in order.
 5. It calls `teardown` on each plugin whose `setup` was called, last one first.
 
 `teardown` also runs after a failure, Ctrl-C and SIGTERM.
@@ -35,14 +41,15 @@ that the plugins exist and runs none of them.
 | --- | --- |
 | `setup` fails, times out or gives a bad reply | no load; teardown; exit `2` |
 | the load can't run | teardown; exit `2` |
-| `report` fails | a warning |
+| `load` or `report` fails | a warning |
 | `teardown` fails | a warning with the plugin's `id` |
 | Ctrl-C or SIGTERM | the current step stops; teardown; exit `130` |
 | Ctrl-C again | in-flight requests and reports are skipped; teardown; exit `130` |
 | Ctrl-C a third time | redliner quits without teardown |
 | redliner is killed, or its terminal closes | no teardown; use `nohup` or `tmux` for a long run |
 
-`report` and `teardown` may take 5 minutes each.
+`report` and `teardown` may take 5 minutes each. `load` may take as long as the
+load and 5 minutes more; an interrupt stops it.
 
 | flag | meaning |
 | --- | --- |
@@ -59,8 +66,8 @@ the cluster. `--dry-run` runs no plugins.
 
 Redliner starts the program once per event, in the config file's directory:
 
-- **The first argument** is the event: `setup`, `report` or `teardown`. Exit `0`
-  for one you don't know or need.
+- **The first argument** is the event: `setup`, `load`, `report` or `teardown`. Exit
+  `0` for one you don't know or need.
 - **stdin** is one JSON object, described below.
 - **stdout** is for the reply to `setup`. Print nothing else there.
 - **stderr** is shown to the user as it comes, each line after `[name]`.

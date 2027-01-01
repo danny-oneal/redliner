@@ -89,29 +89,8 @@ the node's disk during the run; for a long, fast run, set
 
 ## Collect pprof profiles
 
-[`pprof.sh`](pprof.sh) runs `redliner kube --out` and stores Go pprof profiles
-of your service with the reports. It is an example outside of Redliner: copy
-it and change what it captures.
-
-```bash
-deploy/k3s/pprof.sh --target deploy/my-svc --port 6060 --seconds 30 -- \
-  --config my.yaml --out reports
-go tool pprof -http : reports/latest/pprof/cpu.pb.gz
-```
-
-It reaches `/debug/pprof/` through `kubectl port-forward`, so the port may
-listen on `localhost` only and needs no Service. The CPU profile starts with
-the measured load, after the warmup, and a heap profile follows. The exit code
-is Redliner's: a failed capture is only a warning.
-
-- Make `--seconds` shorter than the measured load.
-- It profiles one pod, not every replica.
-- The service has to be running already, so it can't be one that a
-  [plugin](../../docs/plugins.md) deploys for the run.
-- CPU profiling slows the service a little. Compare profiled runs with
-  profiled runs.
-- `--context` goes before the `--`, and `--target-namespace` is for a service
-  outside the load's namespace.
+The [pprof plugin](../../crates/redliner-plugin-pprof/README.md) profiles a Go
+service during the load and stores the profiles with the report.
 
 ## What it creates
 

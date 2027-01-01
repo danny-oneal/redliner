@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{Interval, MissedTickBehavior};
 use volley::{AttackResult, Metrics};
 
@@ -17,6 +17,8 @@ pub struct Live {
     last: Instant,
     total: u64,
     window: Metrics,
+    /// Learns when the measured load starts.
+    started: Option<watch::Sender<bool>>,
 }
 
 impl Live {
@@ -30,7 +32,14 @@ impl Live {
             last: now,
             total: 0,
             window: Metrics::new(),
+            started: None,
         }
+    }
+
+    /// Sends `true` to `started` on [`begin`](Self::begin).
+    pub fn announce(mut self, started: watch::Sender<bool>) -> Self {
+        self.started = Some(started);
+        self
     }
 
     /// Starts the clock at the first measured hit, so an unmeasured warmup
@@ -39,6 +48,9 @@ impl Live {
         let now = Instant::now();
         self.start = now;
         self.last = now;
+        if let Some(started) = &self.started {
+            started.send_replace(true);
+        }
         self.ticker = (!self.every.is_zero()).then(|| {
             let first = tokio::time::Instant::from_std(now + self.every);
             let mut iv = tokio::time::interval_at(first, self.every);

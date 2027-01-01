@@ -8,7 +8,7 @@
 //! TTL running out) removes everything.
 
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,8 +17,9 @@ use std::time::{Duration, Instant, SystemTime};
 use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::watch;
 
 use crate::cli::KubeArgs;
 use crate::config::{parse_target_url, Config};
@@ -57,6 +58,9 @@ const HELPER_SCRIPT: &str = "trap '' TERM; n=0; \
     if pidof redliner >/dev/null; then n=0; else n=$((n+1)); fi; sleep 1; done";
 /// Returns once redliner has exited. `pidof` doesn't match the shell itself.
 const DRAIN_SCRIPT: &str = "while pidof redliner >/dev/null; do sleep 0.2; done";
+/// How `run.rs` starts the line that announces a phase or a replay. The first
+/// one follows the warmup.
+const ATTACK_PREFIX: &[u8] = b"attack: ";
 /// How long the pod may take to start, image pull included.
 const START_TIMEOUT: Duration = Duration::from_secs(300);
 /// Tries at copying the reports; the helper may start after redliner is done.
@@ -339,11 +343,12 @@ fn check_target(url: &str) -> Result<(), KubeError> {
 /// code as this process's own, and where `--out` put the reports. On an
 /// interrupt the Job is deleted, which makes the pod stop firing and print its
 /// partial summary. `arm` is called just before there is something in the
-/// cluster to delete.
+/// cluster to delete, and `loading` learns when the measured load starts.
 pub async fn run(
     args: &KubeArgs,
     cfg: Config,
     arm: impl FnOnce() -> Stop,
+    loading: Option<&watch::Sender<bool>>,
 ) -> Result<(Exit, Option<PathBuf>), KubeError> {
     let bundle = Bundle::new(cfg, args.run.out.is_some())?;
     let name = job_name(SystemTime::now());
@@ -382,7 +387,7 @@ pub async fn run(
 
     let deleted = AtomicBool::new(false);
     let drain_limit = Duration::from_secs(bundle.grace_seconds.saturating_sub(COPY_GRACE_SECONDS));
-    let follow = kubectl.follow(&name, &deleted, drain_limit);
+    let follow = kubectl.follow(&name, &deleted, drain_limit, loading);
     tokio::pin!(follow);
     let ended = tokio::select! {
         r = &mut follow => Some(r),
@@ -634,17 +639,23 @@ impl Kubectl {
     /// Streams the pod's output until it exits, and returns its exit code.
     /// Once `deleted` is set (only for a pod with a helper), the exit code
     /// can't be read any more, and it returns when redliner is gone.
-    async fn follow(&self, job: &str, deleted: &AtomicBool, drain_limit: Duration) -> Result<Exit, KubeError> {
+    async fn follow(
+        &self,
+        job: &str,
+        deleted: &AtomicBool,
+        drain_limit: Duration,
+        started: Option<&watch::Sender<bool>>,
+    ) -> Result<Exit, KubeError> {
         // By label, which still finds the pod while its Job is being deleted.
         let selector = format!("job-name={job}");
-        let mut complete = self.logs(&selector, &["-f", "--tail=-1"]).await?;
+        let mut complete = self.logs(&selector, &["-f", "--tail=-1"], started).await?;
         loop {
             let settled = Instant::now() + SETTLE_TIMEOUT;
             loop {
                 if deleted.load(Ordering::Relaxed) {
                     self.drained(job, drain_limit).await;
                     if !complete {
-                        self.logs(&selector, &["--tail=40"]).await?;
+                        self.logs(&selector, &["--tail=40"], None).await?;
                     }
                     return Ok(Exit::Interrupted);
                 }
@@ -652,7 +663,7 @@ impl Kubectl {
                     PodState::Exited { code, reason } => {
                         if !complete {
                             // The stream broke, maybe before the summary.
-                            self.logs(&selector, &["--tail=40"]).await?;
+                            self.logs(&selector, &["--tail=40"], None).await?;
                         }
                         return exit_of(code, &reason);
                     }
@@ -666,16 +677,40 @@ impl Kubectl {
                 tokio::time::sleep(POLL_INTERVAL).await;
             }
             eprintln!("kube: the log stream ended early; reattaching");
-            complete = self.logs(&selector, &["-f", "--tail=5"]).await?;
+            complete = self.logs(&selector, &["-f", "--tail=5"], started).await?;
         }
     }
 
-    /// Passes the logs through; false when kubectl failed.
-    async fn logs(&self, selector: &str, flags: &[&str]) -> Result<bool, KubeError> {
+    /// Passes the logs through; false when kubectl failed. `started` learns of
+    /// the line that redliner prints when the measured load starts.
+    async fn logs(
+        &self,
+        selector: &str,
+        flags: &[&str],
+        started: Option<&watch::Sender<bool>>,
+    ) -> Result<bool, KubeError> {
         let mut cmd = self.command(&["logs", "-l", selector, "-c", CONTAINER]);
         // Not followed any more: it must not go on printing to the terminal.
         cmd.kill_on_drop(true);
-        Ok(cmd.args(flags).status().await.map_err(KubeError::Spawn)?.success())
+        cmd.args(flags);
+        let Some(started) = started else {
+            return Ok(cmd.status().await.map_err(KubeError::Spawn)?.success());
+        };
+        let mut child = cmd.stdout(Stdio::piped()).spawn().map_err(KubeError::Spawn)?;
+        if let Some(out) = child.stdout.take() {
+            let mut lines = BufReader::new(out);
+            let mut line = Vec::new();
+            while matches!(lines.read_until(b'\n', &mut line).await, Ok(n) if n > 0) {
+                // A reader that went away (`| head`) must not end the run.
+                let mut stdout = io::stdout().lock();
+                let _ = stdout.write_all(&line).and_then(|()| stdout.flush());
+                if line.starts_with(ATTACK_PREFIX) {
+                    started.send_replace(true);
+                }
+                line.clear();
+            }
+        }
+        Ok(child.wait().await.map_err(KubeError::Spawn)?.success())
     }
 }
 

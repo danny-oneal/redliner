@@ -128,12 +128,12 @@ jobs:
             target_env=$(echo "${{ matrix.target }}" | tr '-' '_')
             export "CC_${target_env}=musl-gcc"
           fi
-          cargo build --release --locked -p redliner -p redliner-import -p redliner-plugin-k3s --target ${{ matrix.target }}
+          cargo build --release --locked -p redliner -p redliner-import -p redliner-plugin-k3s -p redliner-plugin-pprof --target ${{ matrix.target }}
 
       - name: Smoke test
         shell: bash
         run: |
-          for name in redliner redliner-import redliner-plugin-k3s; do
+          for name in redliner redliner-import redliner-plugin-k3s redliner-plugin-pprof; do
             bin="target/${{ matrix.target }}/release/$name"
             # Each binary reports the version it's released as.
             reported=$("$bin" --version)
@@ -161,11 +161,12 @@ jobs:
           tar -czf "${staging}.tar.gz" -C "target/${{ matrix.target }}/release" redliner redliner-import
           shasum -a 256 "${staging}.tar.gz" > "${staging}.tar.gz.sha256"
           echo "ASSET=${staging}.tar.gz" >> "$GITHUB_ENV"
-          # On its own: only those who use the plugin should get it.
-          plugin="redliner-plugin-k3s-${VERSION}-${{ matrix.target }}"
-          tar -czf "${plugin}.tar.gz" -C "target/${{ matrix.target }}/release" redliner-plugin-k3s
-          shasum -a 256 "${plugin}.tar.gz" > "${plugin}.tar.gz.sha256"
-          echo "PLUGIN_ASSET=${plugin}.tar.gz" >> "$GITHUB_ENV"
+          # Each on its own: only those who use a plugin should get it.
+          for name in redliner-plugin-k3s redliner-plugin-pprof; do
+            plugin="$name-${VERSION}-${{ matrix.target }}"
+            tar -czf "${plugin}.tar.gz" -C "target/${{ matrix.target }}/release" "$name"
+            shasum -a 256 "${plugin}.tar.gz" > "${plugin}.tar.gz.sha256"
+          done
 
       - name: Upload
         if: needs.plan.outputs.release == 'true'
@@ -175,8 +176,8 @@ jobs:
           path: |
             ${{ env.ASSET }}
             ${{ env.ASSET }}.sha256
-            ${{ env.PLUGIN_ASSET }}
-            ${{ env.PLUGIN_ASSET }}.sha256
+            redliner-plugin-*.tar.gz
+            redliner-plugin-*.tar.gz.sha256
           retention-days: 1
 
   # Only after every target built, so a release never goes out half-populated.

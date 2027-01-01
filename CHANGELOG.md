@@ -6,6 +6,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- `redliner-plugin-pprof`, a separate binary: profiles a Go service with pprof
+  during the load and stores the profiles with the report. It works with an app
+  that the K3s plugin deploys for the run. Get it with
+  `cargo install redliner-plugin-pprof` or from the release's own archive.
+- Plugins get a `load` event when the measured load starts. It runs along with
+  the load. A plugin that doesn't know it should exit `0`, as for any other.
+
+### Changed
+- The `redliner` library: `kube::run` takes a channel that learns when the
+  measured load starts. The command line is unaffected.
+
+### Removed
+- `deploy/k3s/pprof.sh`: use the pprof plugin.
+
 ## [0.10.0] - 2027-01-01
 
 ### Added
