@@ -8,7 +8,6 @@
 //! TTL running out) removes everything.
 
 use std::collections::BTreeMap;
-use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -20,11 +19,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tokio::sync::watch;
 
 use crate::cli::KubeArgs;
 use crate::config::{parse_target_url, Config};
-use crate::report::{adopt_report_dir, at, utc_rfc3339};
+use crate::interrupt::Stop;
+use crate::report::{adopt_report_dir, at, run_stamp};
 use crate::run::Exit;
 
 /// Where the bundled files are mounted in the pod.
@@ -151,6 +150,8 @@ impl Bundle {
         if let Some(r) = &mut cfg.replay {
             take("replay".into(), &mut r.source)?;
         }
+        // They run on this machine, around the Job.
+        cfg.plugins.clear();
         // Loading the config already copied these into `query`.
         for s in &mut cfg.scenarios {
             s.request.query_file.clear();
@@ -307,9 +308,7 @@ fn env_key(name: &str) -> String {
 
 /// Unique per run, so a re-run never collides with the last one.
 fn job_name(now: SystemTime) -> String {
-    let digits: String = utc_rfc3339(now).chars().filter(char::is_ascii_digit).collect();
-    let millis = now.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().subsec_millis();
-    format!("redliner-{digits}-{millis:03}")
+    format!("redliner-{}", run_stamp(now))
 }
 
 /// Refuses what can't work in a pod, whatever the cluster.
@@ -337,33 +336,28 @@ fn check_target(url: &str) -> Result<(), KubeError> {
 }
 
 /// Runs `cfg` in the cluster: streams the pod's output and returns its exit
-/// code as this process's own. When `interrupt` resolves, or on SIGTERM, the
-/// Job is deleted, which makes the pod stop firing and print its partial
-/// summary.
-pub async fn run<F>(args: &KubeArgs, cfg: Config, interrupt: F) -> Result<Exit, KubeError>
-where
-    F: Future<Output = ()> + Send + 'static,
-{
+/// code as this process's own, and where `--out` put the reports. On an
+/// interrupt the Job is deleted, which makes the pod stop firing and print its
+/// partial summary. `arm` is called just before there is something in the
+/// cluster to delete.
+pub async fn run(
+    args: &KubeArgs,
+    cfg: Config,
+    arm: impl FnOnce() -> Stop,
+) -> Result<(Exit, Option<PathBuf>), KubeError> {
     let bundle = Bundle::new(cfg, args.run.out.is_some())?;
     let name = job_name(SystemTime::now());
     let job = bundle.job(&name, &args.image);
     if args.dry_run {
         let list = json!({ "apiVersion": "v1", "kind": "List", "items": [bundle.secret(&name, None), job] });
         println!("{}", serde_json::to_string_pretty(&list)?);
-        return Ok(Exit::Ok);
+        return Ok((Exit::Ok, None));
     }
 
     let kubectl = Kubectl::find(args).await?;
     // Before the Job: a directory that can't be written must not cost a run.
     let copy = args.run.out.as_deref().map(|out| ReportCopy::new(out, &name)).transpose()?;
-    let (stop_tx, mut stop) = watch::channel(false);
-    tokio::spawn(async move {
-        tokio::select! {
-            () = interrupt => {}
-            () = terminated() => {}
-        }
-        let _ = stop_tx.send(true);
-    });
+    let stop = arm();
 
     // The Job first: its uid makes it the Secret's owner from the start. The
     // pod can't start before the Secret exists.
@@ -375,7 +369,7 @@ where
     };
     let started = tokio::select! {
         r = started => r.map(|()| true),
-        () = stopped(&mut stop) => Ok(false),
+        () = stop.stopped() => Ok(false),
     };
     if !matches!(started, Ok(true)) {
         // There is no result to keep, so leave nothing behind.
@@ -383,7 +377,7 @@ where
             eprintln!("kube: job {name} may still exist: {e}");
         }
         started?;
-        return Ok(Exit::Interrupted);
+        return Ok((Exit::Interrupted, None));
     }
 
     let deleted = AtomicBool::new(false);
@@ -392,31 +386,43 @@ where
     tokio::pin!(follow);
     let ended = tokio::select! {
         r = &mut follow => Some(r),
-        () = stopped(&mut stop) => None,
+        () = stop.stopped() => None,
     };
     if ended.is_none() {
         kubectl.delete(&name).await?;
         // Without a helper, the pod vanishing is how following ends.
         deleted.store(copy.is_some(), Ordering::Relaxed);
-        // Shows the partial summary.
-        let _ = follow.await;
     }
     if let Some(Err(_)) = ended {
         // Without a way to follow the pod, nothing would stop its load.
         if let Err(e) = kubectl.delete(&name).await {
             eprintln!("kube: job {name} may still exist: {e}");
         }
-        if copy.is_some() {
-            kubectl.drained(&name, drain_limit).await;
-        }
     }
-    let copied = match &copy {
-        Some(c) => c.collect(&kubectl, &name).await,
-        None => Ok(()),
+    let finish = async {
+        match ended {
+            // Shows the partial summary.
+            None => drop(follow.await),
+            Some(Err(_)) if copy.is_some() => kubectl.drained(&name, drain_limit).await,
+            Some(_) => {}
+        }
+        match &copy {
+            Some(c) => c.collect(&kubectl, &name).await,
+            None => Ok(None),
+        }
+    };
+    let copied = tokio::select! {
+        r = finish => r,
+        () = stop.hurried() => {
+            if let Some(c) = &copy {
+                c.discard();
+            }
+            Ok(None)
+        }
     };
     match ended {
-        None => copied.map(|()| Exit::Interrupted),
-        Some(Ok(exit)) => copied.map(|()| exit),
+        None => copied.map(|dir| (Exit::Interrupted, dir)),
+        Some(Ok(exit)) => copied.map(|dir| (exit, dir)),
         Some(Err(e)) => {
             // Why the run died matters more than its reports.
             if let Err(e) = copied {
@@ -455,7 +461,8 @@ impl ReportCopy {
         let _ = std::fs::remove_dir_all(&self.staging);
     }
 
-    async fn collect(&self, kubectl: &Kubectl, job: &str) -> Result<(), KubeError> {
+    /// Returns the new report directory, if the run got as far as making one.
+    async fn collect(&self, kubectl: &Kubectl, job: &str) -> Result<Option<PathBuf>, KubeError> {
         let pod = match kubectl.pod_name(job).await {
             Ok(pod) => pod,
             Err(e) => {
@@ -473,29 +480,12 @@ impl ReportCopy {
         }
         // Lets the pod finish. If this fails, the helper times out by itself.
         let _ = kubectl.output(&["exec", &pod, "-c", HELPER, "--", "touch", COPIED_MARKER], None).await;
-        match adopt_report_dir(Path::new(&self.out), Path::new(&self.staging)).map_err(KubeError::ReportDir)? {
+        let dir = adopt_report_dir(Path::new(&self.out), Path::new(&self.staging)).map_err(KubeError::ReportDir)?;
+        match &dir {
             Some(dir) => eprintln!("kube: reports in {}", dir.display()),
             None => eprintln!("kube: the run left no report"),
         }
-        Ok(())
-    }
-}
-
-/// Resolves on SIGTERM, e.g. a cancelled CI job: locally that ends the load,
-/// so it must not leave one running in the cluster.
-async fn terminated() {
-    #[cfg(unix)]
-    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-        term.recv().await;
-        return;
-    }
-    std::future::pending().await
-}
-
-async fn stopped(stop: &mut watch::Receiver<bool>) {
-    if stop.wait_for(|s| *s).await.is_err() {
-        // The interrupt can't come any more.
-        std::future::pending::<()>().await;
+        Ok(dir)
     }
 }
 
@@ -542,6 +532,8 @@ impl Kubectl {
             cmd.stdin(Stdio::piped());
         }
         let mut child = cmd
+            // A second Ctrl-C can cut a copy short.
+            .kill_on_drop(true)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -681,6 +673,8 @@ impl Kubectl {
     /// Passes the logs through; false when kubectl failed.
     async fn logs(&self, selector: &str, flags: &[&str]) -> Result<bool, KubeError> {
         let mut cmd = self.command(&["logs", "-l", selector, "-c", CONTAINER]);
+        // Not followed any more: it must not go on printing to the terminal.
+        cmd.kill_on_drop(true);
         Ok(cmd.args(flags).status().await.map_err(KubeError::Spawn)?.success())
     }
 }

@@ -1,0 +1,20 @@
+[package]
+name = "redliner-plugin-k3s"
+version.workspace = true
+edition = "2021"
+rust-version = "1.89"
+description = "Redliner plugin that builds an app, deploys it to K3s for one load test and removes it"
+license = "MIT"
+repository = "https://github.com/danny-oneal/redliner"
+readme = "README.md"
+keywords = ["load-testing", "k3s", "kubernetes", "redliner", "plugin"]
+categories = ["command-line-utilities", "development-tools::testing"]
+
+[[bin]]
+name = "redliner-plugin-k3s"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"

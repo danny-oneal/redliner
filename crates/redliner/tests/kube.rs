@@ -11,7 +11,7 @@ use serde_json::Value;
 
 /// Logs each call, saves what `create` reads, and answers `get pods` with
 /// `pod.json`. `logs -f` runs until the Job is deleted if `hang` exists, and
-/// breaks off if `broken` does. `get pods` fails once `logs` has run if
+/// breaks off if `broken` does; with `stuck` it never ends. `get pods` fails once `logs` has run if
 /// `apidown-after-logs` exists. `cp` copies one run directory, or an empty
 /// report directory if `noreport` exists; it fails if `nocopy` does. After an
 /// interrupt the pod is gone or, if `helper` exists, still called running: the
@@ -32,7 +32,7 @@ case "$*" in
         n=$(grep -c create "$FAKE/calls")
         cat > "$FAKE/created-$n.json"
         printf uid-1 ;;
-    *delete*) touch "$FAKE/deleted" ;;
+    *delete*) touch "$FAKE/deleted"; if [ -e "$FAKE/undeletable" ]; then echo "delete refused" >&2; exit 1; fi ;;
     *"get pods"*)
         [ -e "$FAKE/apidown" ] && exit 1
         cat "$FAKE/pod.json" ;;
@@ -45,7 +45,7 @@ case "$*" in
         echo "pod output"
         if [ -e "$FAKE/hang" ]; then
             touch "$FAKE/following"
-            while [ ! -e "$FAKE/deleted" ]; do sleep 0.05; done
+            while [ ! -e "$FAKE/deleted" ] || [ -e "$FAKE/stuck" ]; do sleep 0.05; done
             echo "partial summary"
             [ -e "$FAKE/helper" ] || echo '{"items":[]}' > "$FAKE/pod.json"
         fi ;;
@@ -341,4 +341,170 @@ fn an_unusable_out_dir_fails_before_the_job() {
     assert_eq!(out.status.code(), Some(2), "{stderr}");
     assert!(stderr.contains("report directory: file/"), "{stderr}");
     assert!(!fake.calls().iter().any(|c| c.contains("create")), "{:?}", fake.calls());
+}
+
+/// Adds a config whose plugin `env` returns `url`, and logs its calls among
+/// `kubectl`'s.
+fn with_plugin(fake: &Fake, url: &str) {
+    let plugin = fake.dir.join("bin/redliner-plugin-env");
+    let body = format!(
+        "#!/bin/sh\necho \"plugin $1\" >> \"$FAKE/calls\"\ncat > \"$FAKE/plugin-$1.json\"\n\
+         [ \"$1\" = setup ] && echo '{{\"target\":{{\"url\":\"{url}\"}}}}'\nexit 0\n"
+    );
+    std::fs::write(&plugin, body).unwrap();
+    std::fs::set_permissions(&plugin, PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::write(
+        fake.dir.join("c.yaml"),
+        "target: {protocol: rest}\nscenarios: [{name: a, weight: 1, request: {path: /x}}]\nplugins: [{use: env, with: {a: 1}}]\n",
+    )
+    .unwrap();
+}
+
+/// `redliner kube` with the config of [`with_plugin`].
+fn plugin_command(fake: &Fake, args: &[&str]) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_redliner"));
+    c.args(["kube", "--config", "c.yaml"]).args(args);
+    c.current_dir(&fake.dir).env("PATH", fake.dir.join("bin")).env("FAKE", &fake.dir);
+    c.process_group(0).stdout(Stdio::piped()).stderr(Stdio::piped());
+    c
+}
+
+fn sent(fake: &Fake, event: &str) -> Value {
+    serde_json::from_slice(&std::fs::read(fake.dir.join(format!("plugin-{event}.json"))).unwrap()).unwrap()
+}
+
+#[test]
+fn plugins_run_here_and_the_pod_gets_only_the_url() {
+    let fake = Fake::new("plugin", "kubectl", r#"{"terminated":{"exitCode":1}}"#);
+    with_plugin(&fake, "http://api.env-1:8080");
+    let out = plugin_command(&fake, &["-n", "load", "--context", "pi"]).output().unwrap();
+    let (_, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+
+    let setup = sent(&fake, "setup");
+    assert_eq!(setup["runner"], "kube");
+    assert_eq!(setup["kube"], serde_json::json!({ "context": "pi", "namespace": "load" }));
+    let calls = fake.calls();
+    assert_eq!(calls.first().unwrap(), "plugin setup");
+    assert_eq!(calls[calls.len() - 2..], ["plugin report", "plugin teardown"]);
+
+    let encoded = fake.created(2)["data"]["redliner.yaml"].as_str().unwrap().to_string();
+    use base64::Engine as _;
+    let pod: Value =
+        serde_json::from_slice(&base64::engine::general_purpose::STANDARD.decode(encoded).unwrap()).unwrap();
+    assert_eq!(pod["target"]["url"], "http://api.env-1:8080");
+    assert!(pod.get("plugins").is_none(), "{pod}");
+
+    let report = sent(&fake, "report");
+    assert_eq!((&report["exit_code"], &report["passed"]), (&1.into(), &false.into()));
+    assert_eq!(report["report_dir"], Value::Null);
+    assert!(report["started_at"].is_string() && report["finished_at"].is_string(), "{report}");
+}
+
+#[test]
+fn a_plugin_target_the_pod_cannot_reach_is_refused_and_torn_down() {
+    let fake = Fake::new("plugin-loopback", "kubectl", "{}");
+    with_plugin(&fake, "http://127.0.0.1:8080");
+    let out = plugin_command(&fake, &[]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(text(&out).1.contains("is the pod itself"), "{:?}", text(&out));
+    assert_eq!(fake.calls(), ["plugin setup", "plugin teardown"]);
+}
+
+#[test]
+fn a_dry_run_does_not_run_plugins() {
+    let fake = Fake::new("plugin-dry", "kubectl", "{}");
+    with_plugin(&fake, "http://api.env-1:8080");
+    let out = plugin_command(&fake, &["--dry-run"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(text(&out).1.contains("--dry-run does not run plugins"), "{:?}", text(&out));
+    let out = plugin_command(&fake, &["--dry-run", "--url", "http://svc"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{:?}", text(&out));
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+}
+
+#[test]
+fn an_interrupted_run_that_also_fails_is_still_interrupted() {
+    let fake = Fake::new("plugin-undeletable", "kubectl", r#"{"running":{}}"#);
+    with_plugin(&fake, "http://api.env-1:8080");
+    std::fs::write(fake.dir.join("hang"), "").unwrap();
+    std::fs::write(fake.dir.join("undeletable"), "").unwrap();
+    let child = plugin_command(&fake, &[]).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !fake.dir.join("following").exists() {
+        assert!(Instant::now() < deadline, "never followed: {:?}", fake.calls());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(Command::new("kill").args(["-INT", "--", &format!("-{}", child.id())]).status().unwrap().success());
+    let out = child.wait_with_output().unwrap();
+    let (_, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(130), "{stderr}");
+    assert!(stderr.contains("delete refused"), "{stderr}");
+    assert_eq!(fake.calls().last().unwrap(), "plugin teardown");
+}
+
+#[test]
+fn an_interrupt_deletes_the_job_before_the_teardown() {
+    // Once, and twice while the pod won't go away.
+    for (signal, times) in [("-INT", 1), ("-TERM", 1), ("-INT", 2)] {
+        let fake = Fake::new(&format!("plugin-stop{signal}{times}"), "kubectl", r#"{"running":{}}"#);
+        with_plugin(&fake, "http://api.env-1:8080");
+        std::fs::write(fake.dir.join("hang"), "").unwrap();
+        if times == 2 {
+            std::fs::write(fake.dir.join("stuck"), "").unwrap();
+        }
+        let child = plugin_command(&fake, &[]).spawn().unwrap();
+        let group = format!("-{}", child.id());
+        for flag in ["following", "deleted"].iter().take(times) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !fake.dir.join(flag).exists() {
+                assert!(Instant::now() < deadline, "never saw {flag}: {:?}", fake.calls());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(Command::new("kill").args([signal, "--", &group]).status().unwrap().success());
+        }
+        let status = child.wait_with_output().unwrap();
+        // Ends the fake's stuck log stream.
+        let _ = std::fs::remove_file(fake.dir.join("stuck"));
+        assert_eq!(status.status.code(), Some(130), "{signal} x{times}: {:?}", text(&status));
+        let calls = fake.calls();
+        let at = |what: &str| calls.iter().position(|c| c.contains(what));
+        assert!(at("delete job").unwrap() < at("plugin teardown").unwrap(), "{calls:?}");
+        assert_eq!(at("plugin report").is_some(), times == 1, "{calls:?}");
+    }
+}
+
+#[test]
+fn a_report_plugin_gets_the_copied_reports() {
+    let fake = Fake::new("plugin-out", "kubectl", DONE);
+    with_plugin(&fake, "http://api.env-1:8080");
+    let out = plugin_command(&fake, &["--out", "out"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{:?}", text(&out));
+    let dir = PathBuf::from(sent(&fake, "report")["report_dir"].as_str().unwrap());
+    assert!(dir.is_absolute() && dir.ends_with("out/20260102T030405Z"), "{dir:?}");
+}
+
+#[test]
+fn a_second_interrupt_skips_the_copy_but_not_the_teardown() {
+    let fake = Fake::new("plugin-hurry", "kubectl", r#"{"running":{}}"#);
+    with_plugin(&fake, "http://api.env-1:8080");
+    for flag in ["hang", "helper", "stuck"] {
+        std::fs::write(fake.dir.join(flag), "").unwrap();
+    }
+    let child = plugin_command(&fake, &["--out", "out"]).spawn().unwrap();
+    let group = format!("-{}", child.id());
+    for flag in ["following", "deleted"] {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !fake.dir.join(flag).exists() {
+            assert!(Instant::now() < deadline, "never saw {flag}: {:?}", fake.calls());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(Command::new("kill").args(["-INT", "--", &group]).status().unwrap().success());
+    }
+    let out = child.wait_with_output().unwrap();
+    let _ = std::fs::remove_file(fake.dir.join("stuck"));
+    assert_eq!(out.status.code(), Some(130), "{:?}", text(&out));
+    assert!(!fake.calls().iter().any(|c| c.contains(" cp ") || c.starts_with("cp ")), "{:?}", fake.calls());
+    assert_eq!(fake.calls().last().unwrap(), "plugin teardown");
+    assert!(fake.out().is_empty(), "{:?}", fake.out());
 }

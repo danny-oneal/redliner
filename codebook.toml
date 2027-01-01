@@ -1,6 +1,8 @@
 words = [
     "Targeter",
     "Vegeta's",
+    "ctr",
+    "dockerfile",
     "introspection",
     "kube",
     "pprof",
@@ -13,4 +15,5 @@ words = [
     "skus",
     "slos",
     "swagger",
+    "teardown",
 ]

@@ -34,6 +34,13 @@ checked on your machine before anything is created in the cluster.
 external URL. A `localhost` target is refused, because in the cluster that is
 the pod itself.
 
+## Build and deploy the app too
+
+With [`redliner-plugin-k3s`](../../crates/redliner-plugin-k3s/README.md), one
+command builds your app, deploys it to a namespace of its own, runs the load
+and deletes the namespace. The plugin runs on your machine; only the load and
+the app run in the cluster.
+
 ## Options
 
 These are added to the flags of a local run:
@@ -99,6 +106,8 @@ is Redliner's: a failed capture is only a warning.
 
 - Make `--seconds` shorter than the measured load.
 - It profiles one pod, not every replica.
+- The service has to be running already, so it can't be one that a
+  [plugin](../../docs/plugins.md) deploys for the run.
 - CPU profiling slows the service a little. Compare profiled runs with
   profiled runs.
 - `--context` goes before the `--`, and `--target-namespace` is for a service
@@ -120,6 +129,8 @@ delay as target latency.
   `report.junit` is ignored. The summary in the output is the result.
 - Progress lines, which a local run writes to stderr, arrive on stdout with the
   summary, because Kubernetes keeps one log per container.
+- On a single node, the target and the load generator share the CPU. Compare
+  runs with each other rather than with production.
 - The config and its files must fit in 1 MiB, the size limit of a Secret. That
   mostly matters for replay logs.
 

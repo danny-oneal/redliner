@@ -451,6 +451,14 @@ pub fn utc_rfc3339(t: SystemTime) -> String {
     format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
 }
 
+/// The moment `t` as digits and a dash, e.g. `20261230101500-042`: unique per
+/// millisecond, and fit for a Kubernetes name.
+pub(crate) fn run_stamp(t: SystemTime) -> String {
+    let digits: String = utc_rfc3339(t).chars().filter(char::is_ascii_digit).collect();
+    let millis = t.duration_since(UNIX_EPOCH).unwrap_or_default().subsec_millis();
+    format!("{digits}-{millis:03}")
+}
+
 // ---- internals ---------------------------------------------------------------
 
 #[derive(Serialize)]

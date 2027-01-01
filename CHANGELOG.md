@@ -17,8 +17,29 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 - A replay prints an `attack: replay for …` line when its load starts, as a
   profile run does for each phase.
+- A plugin's `report` step gets `report_dir` with `redliner kube --out` too.
+- The `redliner` library: `kube::run` also returns where `--out` put the
+  reports. The command line is unaffected.
 - `redliner kube` fails at once when an init container's image can't be pulled
   (a service mesh's, for example), instead of after 5 minutes.
+
+## [0.9.0] - 2026-12-30
+
+### Added
+- Plugins: programs in any language that redliner calls before the load, after
+  the reports and at the end, listed under `plugins` in the config. A plugin
+  can launch what is tested and return its URL, so `target.url` is optional
+  when one is listed. It is torn down after a failure, Ctrl-C and SIGTERM too.
+  Works with `redliner kube`. See `docs/plugins.md`.
+- `--no-plugins` ignores the config's plugins and `--keep-env` leaves what they
+  set up running.
+- `redliner-plugin-k3s`, a separate binary: builds an app, deploys it to a new
+  K3s namespace for one run and deletes it. Not installed by `install.sh`: use
+  `cargo install redliner-plugin-k3s` or the release's own archive for it.
+
+### Changed
+- The `redliner` library: `kube::run` takes a function that starts listening
+  for interrupts instead of a future. The command line is unaffected.
 
 ## [0.8.1] - 2026-12-25
 
@@ -634,7 +655,8 @@ Initial release — a from-scratch Rust port of an internal Go/Vegeta harness.
   violates one or more SLOs.
 - **Reproducibility** — a fixed `load.seed` reproduces pacing and sampling.
 
-[Unreleased]: https://github.com/danny-oneal/redliner/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/danny-oneal/redliner/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/danny-oneal/redliner/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/danny-oneal/redliner/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/danny-oneal/redliner/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/danny-oneal/redliner/compare/v0.6.0...v0.7.0

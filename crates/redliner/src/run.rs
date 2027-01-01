@@ -1,7 +1,8 @@
 //! Run orchestration (Go `run()` in `main.go`).
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -15,13 +16,15 @@ use crate::compare;
 use crate::config::{load_config_file_with, load_config_with, Config, Protocol};
 use crate::data;
 use crate::encode::{new_encoder, EncodeError, MixTargeter};
+use crate::interrupt::{Guard, Interrupt, Stop};
 use crate::kube;
 use crate::live::Live;
 use crate::mix::WeightedMix;
 use crate::phases::{build_phases, unfired, Phase};
+use crate::plugin::{Outcome, Plugins, Runner};
 use crate::replay::schedule::Schedule;
 use crate::replay::targeter::{SchedulePacer, ScheduleTargeter};
-use crate::replay::{build_replay, ReplaySummary};
+use crate::replay::{build_replay, Replay, ReplaySummary};
 use crate::report::{self, Collector, RedactedConfig, RunManifest};
 use crate::slo::{self, fmt_dur, SloResult};
 
@@ -99,7 +102,7 @@ fn new_attacker(cfg: &Config) -> Result<Attacker, volley::Error> {
 }
 
 pub async fn run(args: Args) -> Exit {
-    run_with_interrupt(args, ctrl_c()).await
+    dispatch(args, Interrupt::Terminal).await
 }
 
 /// Like [`run`], but stops the attack when `interrupt` resolves: no new hits
@@ -109,6 +112,10 @@ pub async fn run_with_interrupt<F>(args: Args, interrupt: F) -> Exit
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    dispatch(args, Interrupt::Future(Box::pin(interrupt))).await
+}
+
+async fn dispatch(args: Args, interrupt: Interrupt) -> Exit {
     let result = match args.command {
         Some(Command::Compare(c)) => return compare::run(&c),
         Some(Command::Kube(k)) => run_kube(*k, interrupt).await,
@@ -123,31 +130,11 @@ where
     }
 }
 
-/// Resolves on the first Ctrl-C; a second one exits at once, without reports.
-async fn ctrl_c() {
-    if tokio::signal::ctrl_c().await.is_err() {
-        // No handler could be installed, so there is nothing to wait for.
-        std::future::pending::<()>().await;
-    }
-    eprintln!(
-        "\ninterrupted: no new requests; waiting for in-flight ones (Ctrl-C again to quit now)"
-    );
-    tokio::spawn(async {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            eprintln!("interrupted again: exiting without reports");
-            std::process::exit(Exit::Interrupted.code());
-        }
-    });
-}
-
 /// Runs the load test in a Kubernetes Job. Everything a run builds before
 /// traffic is built here first, so a bad config, log or credential fails on
 /// this machine and not in the pod.
-async fn run_kube<F>(args: KubeArgs, interrupt: F) -> anyhow::Result<Exit>
-where
-    F: std::future::Future<Output = ()> + Send + 'static,
-{
-    let (cfg, _) = load_config(&args.run)?;
+async fn run_kube(args: KubeArgs, interrupt: Interrupt) -> anyhow::Result<Exit> {
+    let Loaded { cfg, dir, .. } = load_config(&args.run)?;
     kube::check(&args, &cfg)?;
     if args.run.validate {
         return run_inner(args.run, interrupt).await;
@@ -155,18 +142,43 @@ where
     cfg.replay.is_some().then(|| build_replay(&cfg)).transpose()?;
     new_encoder(&cfg)?;
     data::build_pools(&cfg.data)?;
-    Ok(kube::run(&args, cfg, interrupt).await?)
+    let runner = Runner::Kube { context: args.context.clone(), namespace: args.namespace.clone() };
+    let plugins = Plugins::find(&cfg.plugins, &dir, runner)?;
+    if args.dry_run && cfg.target.url.is_empty() {
+        anyhow::bail!("--dry-run does not run plugins, so there is no target URL yet; pass --url");
+    }
+    if args.dry_run || cfg.plugins.is_empty() {
+        return Ok(kube::run(&args, cfg, || interrupt.arm(Guard::Job)).await?.0);
+    }
+    let args = &args;
+    with_plugins(plugins, cfg, &args.run, interrupt, |cfg, stop| async move {
+        // Again, now that the target is known.
+        kube::check(args, &cfg)?;
+        let started_at = report::utc_rfc3339(SystemTime::now());
+        let (exit, report_dir) = kube::run(args, cfg, || stop).await?;
+        let finished_at = report::utc_rfc3339(SystemTime::now());
+        Ok(Some(Outcome { exit, report_dir, started_at, finished_at }))
+    })
+    .await
 }
 
-/// The resolved, validated config and the name it goes by in reports.
-fn load_config(args: &RunArgs) -> anyhow::Result<(Config, String)> {
+/// A resolved, validated config.
+struct Loaded {
+    cfg: Config,
+    /// The name it goes by in reports.
+    label: String,
+    /// The config file's directory, where its plugins run.
+    dir: PathBuf,
+}
+
+fn load_config(args: &RunArgs) -> anyhow::Result<Loaded> {
     let source = args
         .config_source(Path::new(DEFAULT_CONFIG).exists())
         .map_err(anyhow::Error::msg)?;
-    let (cfg, config_label) = match source {
+    let (cfg, label, dir) = match source {
         ConfigSource::File(path) => {
             let cfg = load_config_file_with(&path, |c| args.apply_overrides(c))?;
-            (cfg, path.display().to_string())
+            (cfg, path.display().to_string(), path.parent().unwrap_or(Path::new("")).to_path_buf())
         }
         ConfigSource::Url => {
             let (origin, scenario) = args.url_request().map_err(anyhow::Error::msg)?;
@@ -177,20 +189,17 @@ fn load_config(args: &RunArgs) -> anyhow::Result<(Config, String)> {
                 c.target.protocol = Protocol::Rest;
                 c.scenarios = vec![scenario];
             })?;
-            (cfg, URL_CONFIG.to_string())
+            (cfg, URL_CONFIG.to_string(), PathBuf::new())
         }
     };
     // Replay knobs without a replay target are one clear error, not a cascade.
     args.check_replay_knobs(cfg.replay.is_some())
         .map_err(anyhow::Error::msg)?;
-    Ok((cfg, config_label))
+    Ok(Loaded { cfg, label, dir })
 }
 
-async fn run_inner<F>(args: RunArgs, interrupt: F) -> anyhow::Result<Exit>
-where
-    F: std::future::Future<Output = ()> + Send + 'static,
-{
-    let (cfg, config_label) = load_config(&args)?;
+async fn run_inner(args: RunArgs, interrupt: Interrupt) -> anyhow::Result<Exit> {
+    let Loaded { cfg, label, dir } = load_config(&args)?;
     if cfg.target.insecure_tls {
         eprintln!(
             "warning: TLS certificate verification is off (target.insecure_tls / --insecure): \
@@ -200,7 +209,7 @@ where
     }
     // Replay reads and schedules the whole log up front, so a bad log fails
     // before any report dir or request exists.
-    let mut replay = cfg
+    let replay = cfg
         .replay
         .is_some()
         .then(|| build_replay(&cfg))
@@ -220,6 +229,7 @@ where
             }
         }
         data::build_pools(&cfg.data)?;
+        Plugins::find(&cfg.plugins, &dir, Runner::Local)?;
         let proto = serde_json::to_value(cfg.target.protocol)?;
         let mode = match &replay {
             Some(r) => format!("replay {}", r.summary.source),
@@ -227,7 +237,7 @@ where
         };
         println!(
             "{}: valid ({}, {} scenarios, {mode})",
-            config_label,
+            label,
             proto.as_str().unwrap_or("?"),
             cfg.scenarios.len(),
         );
@@ -237,6 +247,88 @@ where
         return Ok(Exit::Ok);
     }
 
+    // Also checked when a plugin has yet to say where the target is: a bad
+    // credential or pool must not surface after minutes of setup. The encoder
+    // copies the URL and headers, so `run_load` builds its own.
+    new_encoder(&cfg)?;
+    let pools = data::build_pools(&cfg.data)?;
+    if cfg.plugins.is_empty() {
+        return Ok(run_load(cfg, label, replay, pools, || interrupt.arm(Guard::Report)).await?.exit);
+    }
+    let plugins = Plugins::find(&cfg.plugins, &dir, Runner::Local)?;
+    with_plugins(plugins, cfg, &args, interrupt, |cfg, stop| async move {
+        let interrupted = stop.clone();
+        // Until the load starts there is nothing to finish.
+        let loading = AtomicBool::new(false);
+        let cut = async {
+            interrupted.stopped().await;
+            if loading.load(Ordering::Relaxed) {
+                interrupted.hurried().await;
+            }
+        };
+        let arm = || {
+            loading.store(true, Ordering::Relaxed);
+            stop
+        };
+        tokio::select! {
+            biased;
+            outcome = run_load(cfg, label, replay, pools, arm) => outcome.map(Some),
+            () = cut => Ok(None),
+        }
+    })
+    .await
+}
+
+/// Runs `load` between the plugins' calls. Whatever happens in between, what
+/// they set up is torn down. `load` returns `None` when it was cut short.
+async fn with_plugins<L, F>(
+    mut plugins: Plugins,
+    mut cfg: Config,
+    args: &RunArgs,
+    interrupt: Interrupt,
+    load: L,
+) -> anyhow::Result<Exit>
+where
+    L: FnOnce(Config, Stop) -> F,
+    F: std::future::Future<Output = anyhow::Result<Option<Outcome>>>,
+{
+    let stop = interrupt.arm(Guard::Plugins);
+    let result = async {
+        if !plugins.setup(&mut cfg, args, &stop).await? {
+            return Ok(Exit::Interrupted);
+        }
+        let Some(outcome) = load(cfg, stop.clone()).await? else {
+            return Ok(Exit::Interrupted);
+        };
+        if !stop.is_hurried() {
+            plugins.report(&outcome, &stop).await;
+        }
+        Ok(outcome.exit)
+    }
+    .await;
+    if args.keep_env {
+        plugins.print_kept();
+    } else {
+        plugins.teardown(&stop).await;
+    }
+    // An interrupt after the verdict still says that the run was cut short.
+    if !stop.is_stopped() {
+        return result;
+    }
+    if let Err(e) = result {
+        eprintln!("redliner: {e:#}");
+    }
+    Ok(Exit::Interrupted)
+}
+
+/// The run itself, once the target is known: harvest, load, verdict, reports.
+async fn run_load(
+    cfg: Config,
+    label: String,
+    mut replay: Option<Replay>,
+    mut pools: data::Pools,
+    arm: impl FnOnce() -> Stop,
+) -> anyhow::Result<Outcome> {
     match &replay {
         Some(r) => {
             let s = &r.summary;
@@ -252,7 +344,6 @@ where
     }
 
     let enc = new_encoder(&cfg)?;
-    let mut pools = data::build_pools(&cfg.data)?;
     data::harvest::run_harvest(&cfg, &mut pools).await?;
     let seed = cfg.load.seed as u64;
     let plan = match &replay {
@@ -277,7 +368,7 @@ where
     let mut manifest = RunManifest {
         started_at: report::utc_rfc3339(wall_start),
         finished_at: None,
-        config_file: config_label,
+        config_file: label,
         config: RedactedConfig::from(&cfg),
         seed: cfg.load.seed,
         requests: None,
@@ -291,11 +382,7 @@ where
 
     // Armed only now: an interrupt before this point has no trail to finish,
     // so the default (kill the process) is right.
-    let (stop_tx, stop) = watch::channel(false);
-    tokio::spawn(async move {
-        interrupt.await;
-        let _ = stop_tx.send(true);
-    });
+    let stop = arm();
 
     // A profile run's clock restarts after its warmup, which isn't measured.
     let mut start = Instant::now();
@@ -315,18 +402,18 @@ where
     let fired = match plan {
         Plan::Profile(t, phases) => {
             (start, shortfall) =
-                attack_profile(&cfg, t, &phases, &checker, &mut collector, &stop, &mut live).await?;
+                attack_profile(&cfg, t, &phases, &checker, &mut collector, stop.signal(), &mut live).await?;
             None
         }
         Plan::Replay(t, schedule) => Some(
-            attack_replay(&cfg, t, schedule, &checker, &mut collector, &stop, &mut live).await?,
+            attack_replay(&cfg, t, schedule, &checker, &mut collector, stop.signal(), &mut live).await?,
         ),
     };
     if let Err(e) = collector.close() {
         eprintln!("warning: results.jsonl is incomplete: {e}");
     }
     let elapsed = start.elapsed();
-    let interrupted = *stop.borrow();
+    let interrupted = stop.is_stopped();
 
     let mut results = slo::evaluate(&cfg.slos, collector.overall());
     let mut passed = slo::passed(&results);
@@ -385,7 +472,8 @@ where
         }
     }
 
-    manifest.finished_at = Some(report::utc_rfc3339(SystemTime::now()));
+    let finished_at = report::utc_rfc3339(SystemTime::now());
+    manifest.finished_at = Some(finished_at.clone());
     manifest.requests = Some(collector.overall().requests);
     manifest.slo_results = results.clone();
     manifest.passed = Some(passed);
@@ -415,13 +503,14 @@ where
     }
     written?;
 
-    if interrupted {
-        return Ok(Exit::Interrupted);
-    }
-    if fell_behind || none_succeeded || (cfg.slos.enforced() && !passed) {
-        return Ok(Exit::SloFailed);
-    }
-    Ok(Exit::Ok)
+    let exit = if interrupted {
+        Exit::Interrupted
+    } else if fell_behind || none_succeeded || (cfg.slos.enforced() && !passed) {
+        Exit::SloFailed
+    } else {
+        Exit::Ok
+    };
+    Ok(Outcome { exit, report_dir: Some(report_dir), started_at: manifest.started_at, finished_at })
 }
 
 /// What the attack section fires: weighted phases, or a replayed log.

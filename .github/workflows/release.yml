@@ -128,12 +128,12 @@ jobs:
             target_env=$(echo "${{ matrix.target }}" | tr '-' '_')
             export "CC_${target_env}=musl-gcc"
           fi
-          cargo build --release --locked -p redliner -p redliner-import --target ${{ matrix.target }}
+          cargo build --release --locked -p redliner -p redliner-import -p redliner-plugin-k3s --target ${{ matrix.target }}
 
       - name: Smoke test
         shell: bash
         run: |
-          for name in redliner redliner-import; do
+          for name in redliner redliner-import redliner-plugin-k3s; do
             bin="target/${{ matrix.target }}/release/$name"
             # Each binary reports the version it's released as.
             reported=$("$bin" --version)
@@ -161,6 +161,11 @@ jobs:
           tar -czf "${staging}.tar.gz" -C "target/${{ matrix.target }}/release" redliner redliner-import
           shasum -a 256 "${staging}.tar.gz" > "${staging}.tar.gz.sha256"
           echo "ASSET=${staging}.tar.gz" >> "$GITHUB_ENV"
+          # On its own: only those who use the plugin should get it.
+          plugin="redliner-plugin-k3s-${VERSION}-${{ matrix.target }}"
+          tar -czf "${plugin}.tar.gz" -C "target/${{ matrix.target }}/release" redliner-plugin-k3s
+          shasum -a 256 "${plugin}.tar.gz" > "${plugin}.tar.gz.sha256"
+          echo "PLUGIN_ASSET=${plugin}.tar.gz" >> "$GITHUB_ENV"
 
       - name: Upload
         if: needs.plan.outputs.release == 'true'
@@ -170,6 +175,8 @@ jobs:
           path: |
             ${{ env.ASSET }}
             ${{ env.ASSET }}.sha256
+            ${{ env.PLUGIN_ASSET }}
+            ${{ env.PLUGIN_ASSET }}.sha256
           retention-days: 1
 
   # Only after every target built, so a release never goes out half-populated.
@@ -199,7 +206,7 @@ jobs:
           for platform in amd64:x86_64 arm64:aarch64; do
             context="image/linux/${platform%%:*}"
             mkdir -p "$context"
-            tar -xzf dist/redliner-*-"${platform##*:}"-unknown-linux-musl.tar.gz -C "$context"
+            tar -xzf dist/redliner-v*-"${platform##*:}"-unknown-linux-musl.tar.gz -C "$context"
           done
           echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           docker buildx create --use

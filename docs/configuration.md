@@ -8,8 +8,8 @@ default (see the README).
 
 Durations use Go syntax: `250ms`, `2m`, `1h30m`, `0`.
 
-The only hard requirements are `target.url` and at least one scenario (with
-the field its protocol needs). Everything else has a default.
+The only hard requirements are `target.url` (unless a [plugin](#plugins) sets
+it) and at least one scenario (with the field its protocol needs). Everything else has a default.
 
 ## Top level
 
@@ -23,13 +23,14 @@ scenarios: [ ... ]
 checks:  { ... }  # optional
 slos:    { ... }  # optional
 report:  { ... }  # optional
+plugins: [ ... ]  # optional
 ```
 
 ## `target`
 
 | key          | type    | default    | notes |
 | ------------ | ------- | ---------- | ----- |
-| `url`        | string  | *required* | full endpoint for GraphQL; base URL for REST (scenario paths are appended, so a query string or fragment here is an error: put query parameters in the scenario `path`); `http://` or `https://`, without `user:password@` (use `auth` or `headers`) |
+| `url`        | string  | *required*, unless a plugin sets it | full endpoint for GraphQL; base URL for REST (scenario paths are appended, so a query string or fragment here is an error: put query parameters in the scenario `path`); `http://` or `https://`, without `user:password@` (use `auth` or `headers`) |
 | `protocol`   | enum    | `graphql`  | `graphql` \| `rest` |
 | `timeout`    | duration| `10s`      | per-request timeout |
 | `headers`    | map     | `{}`       | sent on every request; credential values are redacted in `run_manifest.json` (see below) |
@@ -479,7 +480,19 @@ symlink; see the [README](../README.md#reports) for the file list.
 | `keep_raw` | bool | `true`    | also write `results.jsonl` (one JSON record per request) |
 | `live_stats` | duration | `10s` | print a progress line on stderr this often (running total; rate, success, p95 and failures for the last window); `0s` turns it off, otherwise at least `100ms`. Warmup is not shown (overridable with `--live-stats`) |
 
-### Accepted for compatibility (no effect)
+## `plugins`
+
+Optional. Programs that redliner calls around the run, in this order; see
+[plugins.md](plugins.md) for what they can do. `--no-plugins` ignores the whole
+block and `--keep-env` skips their teardown.
+
+| key       | type     | default    | notes |
+| --------- | -------- | ---------- | ----- |
+| `use`     | string   | *required* | `k3s` runs `redliner-plugin-k3s` from `PATH`; with a slash it is a path, relative to the config file's directory |
+| `with`    | map      | `{}`       | the plugin's own settings, passed on as they are; recorded in `run_manifest.json`, so name environment variables instead of writing secrets |
+| `timeout` | duration | `10m`      | how long its `setup` may take |
+
+## Accepted for compatibility (no effect)
 
 These keys are accepted so configs written for the original Go harness still
 load, but they are not applied by the current Rust client:
