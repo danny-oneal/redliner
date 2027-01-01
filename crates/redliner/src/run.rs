@@ -148,17 +148,16 @@ async fn run_kube(args: KubeArgs, interrupt: Interrupt) -> anyhow::Result<Exit> 
         anyhow::bail!("--dry-run does not run plugins, so there is no target URL yet; pass --url");
     }
     if args.dry_run || cfg.plugins.is_empty() {
-        return Ok(kube::run(&args, cfg, || interrupt.arm(Guard::Job)).await?);
+        return Ok(kube::run(&args, cfg, || interrupt.arm(Guard::Job)).await?.0);
     }
     let args = &args;
     with_plugins(plugins, cfg, &args.run, interrupt, |cfg, stop| async move {
         // Again, now that the target is known.
         kube::check(args, &cfg)?;
         let started_at = report::utc_rfc3339(SystemTime::now());
-        let exit = kube::run(args, cfg, || stop).await?;
+        let (exit, report_dir) = kube::run(args, cfg, || stop).await?;
         let finished_at = report::utc_rfc3339(SystemTime::now());
-        // The reports are gone with the pod.
-        Ok(Some(Outcome { exit, report_dir: None, started_at, finished_at }))
+        Ok(Some(Outcome { exit, report_dir, started_at, finished_at }))
     })
     .await
 }
@@ -629,6 +628,7 @@ async fn attack_replay(
     // Give a slow-but-responding target room to answer the last hits: one
     // request timeout past the last offset, plus a drain second.
     let duration = schedule.span() + cfg.target.timeout.as_std() + Duration::from_secs(1);
+    eprintln!("attack: replay for {:?}", schedule.span());
     let pacer = Arc::new(SchedulePacer::new(schedule));
     let mut rx =
         attacker.attack_until(targeter.clone(), pacer, duration, "replay".into(), stop.clone());

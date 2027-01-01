@@ -39,8 +39,8 @@ make validate CONFIG=configs/rest-example/redliner.yaml
 
 CI runs `make lint`, `make test`, `cargo +1.89 check` (MSRV), `cargo package
 --workspace` (every crate publishable), `make test-install` (shellcheck +
-`scripts/install.sh` against a fake release) and `make test-release` (the
-release scripts); all must pass. Keep clippy clean — warnings are errors.
+`scripts/install.sh` against a fake release), `make test-release` (the
+release scripts) and `make test-pprof` (`deploy/k3s/pprof.sh`); all must pass. Keep clippy clean — warnings are errors.
 
 ## Testing
 
@@ -99,7 +99,7 @@ Pushes to `main` that don't change the version build nothing. A hand-pushed
 tag that doesn't match the crate version fails the workflow. A PR that touches
 the workflow, the release scripts, a `Cargo.toml` or `Cargo.lock` runs the
 same builds without publishing. `make test-install` and `make test-release`
-test the scripts locally.
+test the scripts locally, and `make test-pprof` tests `deploy/k3s/pprof.sh`.
 
 If the publish step fails after it created the release (an asset upload
 failed, say), the tag `vX.Y.Z` now exists, so a re-run sees the version as

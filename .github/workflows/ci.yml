@@ -61,10 +61,13 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Shellcheck
-        run: shellcheck -s sh scripts/*.sh
+        run: shellcheck -s sh scripts/*.sh deploy/k3s/*.sh
 
       - name: Install against a fake release
         run: make test-install
 
       - name: Release version bump and notes
         run: make test-release
+
+      - name: pprof example against a fake cluster
+        run: make test-pprof

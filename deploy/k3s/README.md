@@ -52,11 +52,66 @@ These are added to the flags of a local run:
 | `--image`           | image to run (default: the one published with your `redliner` version) |
 | `--dry-run`         | print the manifest instead of running it |
 
+`--out DIR` works too: see [Keep the reports](#keep-the-reports).
+
 Exit codes are those of a local run: `0` passed, `1` an SLO was violated or no
 request succeeded, `2` config, runtime or cluster error, `130` interrupted.
 
 **Ctrl-C** (or `SIGTERM`, such as a cancelled CI job) deletes the Job. The pod stops firing, and its partial summary is
 still printed.
+
+## Keep the reports
+
+By default the report directory is discarded with the pod. `--out` copies it to
+your machine when the run ends, as if it had run there:
+
+```bash
+redliner kube --config my.yaml --out reports
+redliner compare reports/baseline reports/latest
+```
+
+Partial reports are copied after a Ctrl-C too. `report.dir` in a config does
+not turn this on; only the flag does.
+
+`--out` adds a small `busybox` container to the pod, which keeps the reports
+reachable once `redliner` has exited. So the cluster must be able to pull
+`busybox`, and you need permission to `exec` into pods. If the copy fails, the
+exit code is `2` and the error includes a command to retry it with. You have
+10 minutes: then the helper exits and the reports are gone. After a Ctrl-C the
+copy itself has to finish within those 10 minutes, too.
+
+If you delete the Job by hand, the helper can keep the pod terminating for 10
+minutes. `kubectl delete pod --grace-period=0 --force` ends it sooner.
+
+The raw per-request stream (`results.jsonl`) is part of the reports. It uses
+the node's disk during the run; for a long, fast run, set
+`report.keep_raw: false`.
+
+## Collect pprof profiles
+
+[`pprof.sh`](pprof.sh) runs `redliner kube --out` and stores Go pprof profiles
+of your service with the reports. It is an example outside of Redliner: copy
+it and change what it captures.
+
+```bash
+deploy/k3s/pprof.sh --target deploy/my-svc --port 6060 --seconds 30 -- \
+  --config my.yaml --out reports
+go tool pprof -http : reports/latest/pprof/cpu.pb.gz
+```
+
+It reaches `/debug/pprof/` through `kubectl port-forward`, so the port may
+listen on `localhost` only and needs no Service. The CPU profile starts with
+the measured load, after the warmup, and a heap profile follows. The exit code
+is Redliner's: a failed capture is only a warning.
+
+- Make `--seconds` shorter than the measured load.
+- It profiles one pod, not every replica.
+- The service has to be running already, so it can't be one that a
+  [plugin](../../docs/plugins.md) deploys for the run.
+- CPU profiling slows the service a little. Compare profiled runs with
+  profiled runs.
+- `--context` goes before the `--`, and `--target-namespace` is for a service
+  outside the load's namespace.
 
 ## What it creates
 
@@ -70,7 +125,7 @@ delay as target latency.
 
 ## Limits
 
-- The report directory is discarded with the pod, so `--out` is refused and
+- Without `--out`, the report directory is discarded with the pod and
   `report.junit` is ignored. The summary in the output is the result.
 - Progress lines, which a local run writes to stderr, arrive on stdout with the
   summary, because Kubernetes keeps one log per container.

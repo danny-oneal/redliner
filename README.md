@@ -426,8 +426,9 @@ redliner kube --url http://my-svc/health --rate 50 --duration 30s --slo-p95 250m
 BENCH_TOKEN=... redliner kube --config my.yaml
 ```
 
-See **[deploy/k3s/README.md](https://github.com/danny-oneal/redliner/blob/main/deploy/k3s/README.md)** for namespaces, limits and
-GitOps.
+Add `--out reports` to copy the reports back to your machine. See
+**[deploy/k3s/README.md](https://github.com/danny-oneal/redliner/blob/main/deploy/k3s/README.md)** for that, collecting pprof
+profiles of the service, namespaces, limits and GitOps.
 
 ### Build, deploy and test in one command
 

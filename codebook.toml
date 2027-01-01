@@ -5,6 +5,8 @@ words = [
     "dockerfile",
     "introspection",
     "kube",
+    "pprof",
+    "busybox",
     "kubectl",
     "lookups",
     "openapi",

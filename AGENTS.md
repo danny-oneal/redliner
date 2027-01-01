@@ -67,9 +67,10 @@ All of these must pass (`.github/workflows/ci.yml`). Run the first two for every
 | test | `cargo test --workspace --locked` | always |
 | package | `cargo package --workspace --locked` (add `--allow-dirty` while a packaged file has uncommitted changes) | manifests, READMEs, new files a crate must ship, the engine's public API |
 | MSRV | `cargo +1.89 check --workspace --all-targets --locked` | new std/library APIs, dependency bumps |
-| shell | `shellcheck -s sh scripts/*.sh` | any script |
+| shell | `shellcheck -s sh scripts/*.sh deploy/k3s/*.sh` | any script |
 | install script | `make test-install` | `scripts/install.sh` |
 | release scripts | `make test-release` | `scripts/release.sh`, `scripts/changelog-section.sh`, the manifest layout |
+| pprof example | `make test-pprof` | `deploy/k3s/pprof.sh`, the `attack:` lines it waits for |
 
 `release.yml` also builds every release target on a PR that touches the workflow, the `Dockerfile`, the release or install scripts, or any `Cargo.toml` / `Cargo.lock`.
 
@@ -217,6 +218,7 @@ Do not introduce `rand::rng()`, `thread_rng`, OS entropy, or a time-derived valu
 - **`compare.rs`** only reads two finished report directories and never fires traffic. It gates latency percentiles and throughput; success rate is shown but not gated.
 - **`kube.rs`** runs the same test as a Kubernetes Job by shelling out to `kubectl` (or `k3s kubectl`). `run_kube` first builds everything a local run builds before traffic, so a bad config fails on this machine. `Bundle::new` then makes the config self-contained: file pools and the replay log are copied into the bundle and their paths rewritten, `query_file` is cleared (already inlined), credentials named by `target.auth` are read from the environment, and the result goes into one Secret owned by the Job. The pod is started with only `--config /etc/redliner/redliner.yaml`.
   - Consequence: a run flag that changes the config works under `kube` for free, because the config is resolved locally. Anything a run reads from the *local machine* (a new file path field, a new credential env var) must be added to `Bundle::new`, or it will be missing in the pod.
+  - With `--out`, a `busybox` helper container keeps the pod up until the reports are copied out with `kubectl cp`. After the Job is deleted, never wait for the pod's *status* to show that `redliner` exited: the kubelet reports nothing until every container has, and the helper waits for the client. Ask the helper (`Kubectl::drained`). See `docs/superpowers/specs/2026-12-22-kube-out-pprof-design.md`.
   - Read `docs/superpowers/specs/2026-12-19-redliner-kube-design.md` and `docs/superpowers/specs/2026-10-20-dockerize-k3s-design.md` before changing the Job, the image or the stop-signal handling.
 
 ### Plugins (`plugin.rs`, `interrupt.rs`, `crates/redliner-plugin-k3s`)

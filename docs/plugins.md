@@ -101,7 +101,7 @@ esac
 | `state` | all | what this plugin's `setup` returned, or `null` |
 | `exit_code` | `report` | what redliner will exit with, unless it is interrupted later |
 | `passed` | `report` | `true` if `exit_code` is `0` |
-| `report_dir` | `report` | the absolute report directory; `null` with `redliner kube`, where it stays in the pod |
+| `report_dir` | `report` | the absolute report directory; `null` with `redliner kube`, where it stays in the pod, unless `--out` copies it |
 | `started_at`, `finished_at` | `report` | when the load ran, in UTC; for example to query a profiler |
 
 Ignore fields you don't know; later versions may add some.
